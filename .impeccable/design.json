@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-10-02T00:00:00.000Z",
+  "title": "Design System: SideDock Marketing Surface",
+  "extensions": {
+    "colorMeta": {
+      "paper": { "role": "neutral", "displayName": "Warm Paper", "canonical": "#f8f7e9", "tonalRamp": ["#151714", "#30352a", "#51594a", "#707b63", "#929e80", "#b1bc9a", "#d2d8c1", "#f8f7e9"] },
+      "paper-deep": { "role": "neutral", "displayName": "Paper Deep", "canonical": "#ece9dc", "tonalRamp": ["#161616", "#33332f", "#514f49", "#716e66", "#918e85", "#b2afa5", "#d2d0c6", "#ece9dc"] },
+      "ink": { "role": "neutral", "displayName": "Near-Black Ink", "canonical": "#141515", "tonalRamp": ["#141515", "#2c2e2e", "#464848", "#606262", "#7a7c7c", "#969898", "#b4b6b6", "#d4d6d6"] },
+      "ink-soft": { "role": "neutral", "displayName": "Soft Ink", "canonical": "#565653", "tonalRamp": ["#1a1a19", "#343432", "#4f4f4b", "#696964", "#85847f", "#a09f9a", "#bcbcb7", "#d8d8d2"] },
+      "muted": { "role": "neutral", "displayName": "Muted Graphite", "canonical": "#74736d", "tonalRamp": ["#22221f", "#3f3e3a", "#5b5a55", "#76746e", "#92918b", "#aeada7", "#cac9c2", "#e5e4dc"] },
+      "rule": { "role": "neutral", "displayName": "Rule Grey", "canonical": "#c8c4b5", "tonalRamp": ["#282821", "#49483f", "#68675c", "#888679", "#a6a498", "#c8c4b5", "#dad7cb", "#efede5"] },
+      "acid": { "role": "primary", "displayName": "Fluorescent Chartreuse", "canonical": "#bcf808", "tonalRamp": ["#1b2500", "#354a00", "#526f00", "#719600", "#8fba00", "#a6d500", "#bcf808", "#e8ff9d"] },
+      "acid-deep": { "role": "primary", "displayName": "Deep Chartreuse", "canonical": "#83ad00", "tonalRamp": ["#171f00", "#2e3c00", "#465a00", "#5e7800", "#719300", "#83ad00", "#abc85d", "#dce9b9"] },
+      "white": { "role": "neutral", "displayName": "Editorial White", "canonical": "#fffef8", "tonalRamp": ["#21211e", "#41413d", "#62615c", "#82817b", "#a1a099", "#c1c0b8", "#e0dfd6", "#fffef8"] }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "Expanded Editorial Display", "purpose": "Hero statements and section declarations only." },
+      "body": { "displayName": "Practical Body", "purpose": "Product facts, captions, and interactive labels." },
+      "label": { "displayName": "Index Label", "purpose": "Navigation metadata, route kickers, and image captions." }
+    },
+    "shadows": [
+      { "name": "evidence-ambient", "value": "0 18px 45px rgba(20, 21, 21, .14)", "purpose": "Separate real product screenshots from the paper field." }
+    ],
+    "motion": [
+      { "name": "state-standard", "value": "transform .22s ease, background-color .22s ease, color .22s ease", "purpose": "Buttons, tabs, and route controls." },
+      { "name": "reveal", "value": "opacity .55s ease, transform .55s ease", "purpose": "Scroll-in section reveals; disabled under prefers-reduced-motion." }
+    ],
+    "breakpoints": [
+      { "name": "wide", "value": "1100px" },
+      { "name": "compact", "value": "760px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Download Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Dark platform download control with a chartreuse hover signal.",
+      "html": "<button class=\"ds-btn-primary\"><span>DOWNLOAD FOR WINDOWS</span><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 3v12m0 0 4-4m-4 4-4-4M5 21h14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"/></svg></button>",
+      "css": ".ds-btn-primary { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:72px; padding:13px 15px; border:1px solid var(--ink); border-radius:1.5px; background:var(--ink); color:var(--white); font:600 16px/1 'Zalando Sans Expanded', sans-serif; letter-spacing:-.02em; transition:transform .22s ease, background-color .22s ease, color .22s ease; } .ds-btn-primary:hover { transform:translateY(-3px); background:var(--acid); color:var(--ink); } .ds-btn-primary:focus-visible { outline:3px solid var(--acid-deep); outline-offset:4px; } .ds-btn-primary svg { width:20px; height:20px; }"
+    },
+    {
+      "name": "Secondary Download Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Light platform download control for the paired endpoint.",
+      "html": "<button class=\"ds-btn-secondary\"><span>GET THE ANDROID CLIENT</span><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M12 3v12m0 0 4-4m-4 4-4-4M5 21h14\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"/></svg></button>",
+      "css": ".ds-btn-secondary { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:72px; padding:13px 15px; border:1px solid var(--ink); border-radius:1.5px; background:var(--white); color:var(--ink); font:600 16px/1 'Zalando Sans Expanded', sans-serif; letter-spacing:-.02em; transition:transform .22s ease, background-color .22s ease; } .ds-btn-secondary:hover { transform:translateY(-3px); background:var(--acid); } .ds-btn-secondary:focus-visible { outline:3px solid var(--acid-deep); outline-offset:4px; }"
+    },
+    {
+      "name": "Top Rail Navigation",
+      "kind": "nav",
+      "refersTo": "top-nav",
+      "description": "Black rail with brand mark, section links, and compact mobile menu.",
+      "html": "<nav class=\"ds-nav\"><strong>SideDock</strong><a href=\"#connection\">CONNECTION</a><a href=\"#console\">CONSOLE</a><a href=\"#download\">DOWNLOAD</a></nav>",
+      "css": ".ds-nav { display:flex; align-items:center; gap:30px; min-height:58px; padding:0 4vw; background:var(--ink); color:var(--white); } .ds-nav strong { margin-right:auto; color:var(--white); font:600 21px/1 'Zalando Sans Expanded', sans-serif; letter-spacing:-.045em; } .ds-nav a { color:var(--white); font:500 11px/1 'DM Sans', sans-serif; letter-spacing:.17em; text-decoration:none; transition:color .22s ease; } .ds-nav a:hover { color:var(--acid); }"
+    },
+    {
+      "name": "Route Index Marker",
+      "kind": "custom",
+      "refersTo": "index-marker",
+      "description": "Circular numbered marker for USB, LAN, and media route entries.",
+      "html": "<span class=\"ds-index-marker\">01</span>",
+      "css": ".ds-index-marker { display:grid; place-items:center; width:33px; height:33px; border-radius:50%; background:var(--acid); color:var(--ink); font:600 15px/1 'Zalando Sans Expanded', sans-serif; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Desktop Culture Spread",
+    "overview": "SideDock is presented as a warm-paper technical magazine for people who already think in desks, ports, screens, and routes. The surface puts the useful outcome first: a Windows laptop and Android tablet sharing one workspace. Near-black ink supplies authority, fluorescent chartreuse marks the next action, and thin rules keep the page feeling edited rather than templated.\n\nThe page is intentionally flat and typographic. Real SideDock screenshots carry the product proof, while the single workspace plate supplies a human working scene. The composition reads left to right as promise, evidence, and connection index. Every control remains factual and traceable to the README product constraints.",
+    "keyCharacteristics": ["Warm paper field with near-black ink and one chartreuse action color.", "Oversized compressed editorial type paired with practical body text.", "Thin rules, compact indices, and numbered routes instead of generic feature cards.", "Full-color product screenshots used as evidence inside an otherwise restrained system."],
+    "rules": [
+      { "name": "The One Signal Rule", "body": "Chartreuse is reserved for actions, active states, and route points; it should remain scarce enough to feel like a signal.", "section": "colors" },
+      { "name": "The Two Voice Rule", "body": "Use the expanded display face for declarations and DM Sans for anything the visitor must operate or verify.", "section": "typography" },
+      { "name": "The Flat-by-Default Rule", "body": "Surfaces stay flat at rest; the only lift is the small hover translation on download buttons and the practical shadow under evidence screenshots.", "section": "elevation" }
+    ],
+    "dos": ["Do keep the warm paper, near-black ink, and chartreuse signal consistent across new sections.", "Do use real SideDock UI screenshots for proof and label synthetic scene imagery as illustrative where appropriate.", "Do keep platform actions explicit: Windows desktop and Android client remain separate downloads.", "Do preserve the left-to-right promise/evidence/index reading order on desktop.", "Do keep all controls keyboard-focusable with the chartreuse-deep outline."],
+    "donts": ["Don't add gradients, glassmorphism, oversized rounded cards, or generic SaaS feature grids.", "Don't use the expanded display face for dense explanatory copy.", "Don't turn numbers into performance claims; they are route labels or requirements.", "Don't invent testimonials, customer logos, pricing, benchmarks, or stability promises.", "Don't bury the prototype status or the USB/LAN prerequisites."]
+  }
+}
