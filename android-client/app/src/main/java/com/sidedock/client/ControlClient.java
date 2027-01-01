@@ -461,13 +461,23 @@ public final class ControlClient {
     private final Object writeLock = new Object();
     private final Object pointerAbsLock = new Object();
 
-    private Socket socket;
-    private BufferedWriter writer;
-    private ScheduledFuture<?> heartbeatTask;
-    private boolean running;
-    private boolean manuallyStopped;
+    private volatile Socket socket;
+    private volatile BufferedWriter writer;
+    private volatile ScheduledFuture<?> heartbeatTask;
+    private volatile boolean running;
+    private volatile boolean manuallyStopped;
+    private volatile boolean connectLoopActive;
+    private volatile boolean fastReconnectRequested;
+    private volatile Thread networkThread;
     private int reconnectCount;
     private int missedPongs;
+    private volatile int displayRefreshHz;
+
+    public void setDisplayRefreshHz(int refreshHz) {
+        if (refreshHz > 0) {
+            displayRefreshHz = refreshHz;
+        }
+    }
     private long sentCount;
     private long receivedCount;
     private long lastStatsEmitAtMs;
@@ -493,44 +503,60 @@ public final class ControlClient {
         networkExecutor.execute(new Runnable() {
             @Override
             public void run() {
-            if (running) {
+                if (running && connectLoopActive) {
                     return;
-            }
-            manuallyStopped = false;
-            running = true;
-            reconnectCount = 0;
-            connectLoop(true);
+                }
+                manuallyStopped = false;
+                running = true;
+                reconnectCount = 0;
+                connectLoop(true);
             }
         });
     }
 
     public void reconnectNow() {
-        networkExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-            closeSocket();
-            if (!running) {
-                manuallyStopped = false;
-                running = true;
-            }
-            connectLoop(false);
-            }
-        });
+        manuallyStopped = false;
+        running = true;
+        fastReconnectRequested = true;
+        reconnectCount = 0;
+        ScheduledFuture<?> activeHeartbeat = heartbeatTask;
+        if (activeHeartbeat != null) {
+            activeHeartbeat.cancel(true);
+        }
+        closeSocketAsync(socket);
+        Thread activeThread = networkThread;
+        if (activeThread != null) {
+            activeThread.interrupt();
+        }
+        if (!connectLoopActive) {
+            networkExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (connectLoopActive) {
+                        return;
+                    }
+                    manuallyStopped = false;
+                    running = true;
+                    connectLoop(false);
+                }
+            });
+        }
     }
 
     public void stop() {
-        networkExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-            manuallyStopped = true;
-            running = false;
-            if (heartbeatTask != null) {
-                heartbeatTask.cancel(true);
-            }
-            closeSocket();
-            emitState(ConnectionState.DISCONNECTED);
-            }
-        });
+        manuallyStopped = true;
+        running = false;
+        fastReconnectRequested = false;
+        ScheduledFuture<?> activeHeartbeat = heartbeatTask;
+        if (activeHeartbeat != null) {
+            activeHeartbeat.cancel(true);
+        }
+        closeSocketAsync(socket);
+        Thread activeThread = networkThread;
+        if (activeThread != null) {
+            activeThread.interrupt();
+        }
+        emitState(ConnectionState.DISCONNECTED);
     }
 
     public void shutdown() {
@@ -619,7 +645,14 @@ public final class ControlClient {
             "localPipelineLatencyMs", localPipelineLatencyMs,
             "encodeMs", lastEncodeMs,
             "latencyErrorBoundMs", latencyErrorBoundMs,
+            "displayRefreshHz", displayRefreshHz,
             "state", state
+        ));
+    }
+
+    public void sendVideoKeyFrameRequest(String reason) {
+        sendFromAnyThread("video_keyframe_request", payload(
+            "reason", reason == null ? "" : reason
         ));
     }
 
@@ -1027,27 +1060,42 @@ public final class ControlClient {
 
     private void connectLoop(boolean firstAttempt) {
         boolean first = firstAttempt;
-        while (running && !manuallyStopped) {
-            emitState(first ? ConnectionState.CONNECTING : ConnectionState.RECONNECTING);
-            first = false;
+        connectLoopActive = true;
+        networkThread = Thread.currentThread();
+        try {
+            while (running && !manuallyStopped) {
+                Thread.interrupted();
+                fastReconnectRequested = false;
+                emitState(first ? ConnectionState.CONNECTING : ConnectionState.RECONNECTING);
+                first = false;
 
-            try {
-                openAndRead();
-            } catch (Exception ex) {
-                log("连接断开: " + (ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage()));
-            } finally {
-                if (heartbeatTask != null) {
-                    heartbeatTask.cancel(true);
+                try {
+                    openAndRead();
+                } catch (Exception ex) {
+                    log("连接断开: " + (ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage()));
+                } finally {
+                    ScheduledFuture<?> activeHeartbeat = heartbeatTask;
+                    if (activeHeartbeat != null) {
+                        activeHeartbeat.cancel(true);
+                    }
+                    closeSocket();
                 }
-                closeSocket();
-            }
 
-            if (running && !manuallyStopped) {
-                reconnectCount += 1;
-                long delayMs = Math.min(1000L * reconnectCount, 5000L);
-                log("准备重连，第 " + reconnectCount + " 次，" + delayMs + "ms 后重试");
-                sleepQuietly(delayMs);
+                if (running && !manuallyStopped) {
+                    if (fastReconnectRequested) {
+                        fastReconnectRequested = false;
+                        reconnectCount = 0;
+                        continue;
+                    }
+                    reconnectCount += 1;
+                    long delayMs = Math.min(1000L * reconnectCount, 5000L);
+                    log("准备重连，第 " + reconnectCount + " 次，" + delayMs + "ms 后重试");
+                    sleepQuietly(delayMs);
+                }
             }
+        } finally {
+            connectLoopActive = false;
+            networkThread = null;
         }
     }
 
@@ -1068,7 +1116,10 @@ public final class ControlClient {
         log("已连接 " + connectionProfile.getHost() + ":" + connectionProfile.getControlPort()
             + (connectionProfile.isLan() ? "（TLS 局域网）" : "（USB）"));
 
-        send("hello", payload("client", "SideDock.Android", "androidApi", Build.VERSION.SDK_INT));
+        send("hello", payload(
+            "client", "SideDock.Android",
+            "androidApi", Build.VERSION.SDK_INT,
+            "displayRefreshHz", displayRefreshHz));
         send("status", payload("state", "CONNECTED"));
         startHeartbeat();
 
@@ -1553,15 +1604,40 @@ public final class ControlClient {
         return type != null && type.startsWith("input_");
     }
 
-    private void closeSocket() {
+    private void closeSocketAsync(final Socket target) {
+        if (target == null) {
+            return;
+        }
+        Runnable closeTask = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    target.close();
+                } catch (Exception ignored) {
+                }
+            }
+        };
         try {
-            if (socket != null) {
-                socket.close();
+            heartbeatExecutor.execute(closeTask);
+        } catch (RejectedExecutionException ex) {
+            Thread fallback = new Thread(closeTask, "SideDock-ControlClose");
+            fallback.setDaemon(true);
+            fallback.start();
+        }
+    }
+
+    private void closeSocket() {
+        Socket current = socket;
+        try {
+            if (current != null) {
+                current.close();
             }
         } catch (Exception ignored) {
         } finally {
-            socket = null;
-            writer = null;
+            if (socket == current) {
+                socket = null;
+                writer = null;
+            }
         }
     }
 

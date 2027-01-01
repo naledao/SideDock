@@ -237,7 +237,7 @@ public sealed partial class MainWindow : Window
     private string? _lastAdbReverseSerial;
     private string _lastAdbReverseDetail = "启动主机时自动配置 ADB reverse。";
     private bool _restartingForCameraFacing;
-    private bool _cameraPreviewEnabled = true;
+    private bool _cameraPreviewEnabled;
     private bool _previewTimersReady;
     private bool _windowHiddenToTray;
     private bool _loadingAudioEndpointChoices;
@@ -305,7 +305,7 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _cameraRuntimeConfigDebounceCts;
     private bool _cameraRuntimeConfigApplyQueued;
     private int _cameraRuntimeConfigRequestSerial;
-    private bool _overviewCameraRequestedEnabled = true;
+    private bool _overviewCameraRequestedEnabled;
     private bool _overviewCameraBannerDismissed;
     private CameraRuntimeApplyState _cameraRuntimeApplyState = CameraRuntimeApplyState.None;
     private CameraConfigSelection? _pendingCameraRuntimeConfig;
@@ -2954,10 +2954,40 @@ public sealed partial class MainWindow : Window
             _appSettings.VirtualDisplayRefreshRate)) ?? "120";
         var running = TryGetRunningHostProcess(out _);
         var applying = _virtualDisplayModeApplyInProgress || _virtualDisplayOperationInProgress;
+        var hasLiveMode = running && (_videoDiagnostics.HasActiveLiveVideoMode || _videoDiagnostics.HasRecentEncoderStats);
 
-        OverviewVideoLinkModeText.Text = $"{FormatOverviewVirtualDisplayResolutionLabel(resolution)} {refreshRate} fps";
+        if (hasLiveMode)
+        {
+            var liveResolutionLabel = FormatLiveVideoResolutionLabel(
+                _videoDiagnostics.LiveWidth,
+                _videoDiagnostics.LiveHeight,
+                FirstNonEmpty(_videoDiagnostics.LiveResolutionPreset, resolution));
+            var liveFps = _videoDiagnostics.LiveFps > 0
+                ? _videoDiagnostics.LiveFps
+                : _videoDiagnostics.StreamFps > 0
+                    ? (int)Math.Round(_videoDiagnostics.StreamFps)
+                    : int.TryParse(refreshRate, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedConfiguredFps)
+                        ? parsedConfiguredFps
+                        : 60;
+            var targetMbps = _videoDiagnostics.LiveTargetBitrate > 0
+                ? Math.Max(1, (int)Math.Round(_videoDiagnostics.LiveTargetBitrate / 1_000_000.0))
+                : RecommendedOverviewVideoBitrateMbps(
+                    FirstNonEmpty(_videoDiagnostics.LiveResolutionPreset, resolution),
+                    liveFps.ToString(CultureInfo.InvariantCulture),
+                    IsLanConnectionMode());
+
+            OverviewVideoLinkModeText.Text = $"{liveResolutionLabel} {liveFps} fps";
+            OverviewVideoLinkDetailText.Text = _videoDiagnostics.HasRecentEncoderStats && _videoDiagnostics.OutputKbps > 0
+                ? $"H.264 · 实际 {(_videoDiagnostics.OutputKbps / 1000.0):F1} / {targetMbps} Mbps"
+                : $"H.264 · 当前 {targetMbps} Mbps";
+        }
+        else
+        {
+            OverviewVideoLinkModeText.Text = $"{FormatOverviewVirtualDisplayResolutionLabel(resolution)} {refreshRate} fps";
+            OverviewVideoLinkDetailText.Text = $"H.264 · 推荐 {RecommendedOverviewVideoBitrateMbps(resolution, refreshRate, IsLanConnectionMode())} Mbps";
+        }
+
         OverviewVideoLinkModeText.Foreground = running || applying ? _overviewPrimaryBrush : _secondaryBrush;
-        OverviewVideoLinkDetailText.Text = $"H.264 · 推荐 {RecommendedOverviewVideoBitrateMbps(resolution, refreshRate)} Mbps";
         OverviewVideoLinkStatusDot.Fill = applying
             ? _overviewPrimaryBrush
             : running
@@ -2965,16 +2995,38 @@ public sealed partial class MainWindow : Window
                 : _overviewMutedBrush;
     }
 
+    private static string FormatLiveVideoResolutionLabel(int width, int height, string fallbackPreset)
+    {
+        return (width, height) switch
+        {
+            (2560, 1440) => "2K",
+            (1920, 1080) => "1080p",
+            (1280, 720) => "720p",
+            ( > 0, > 0) => $"{width}×{height}",
+            _ => FormatOverviewVirtualDisplayResolutionLabel(fallbackPreset)
+        };
+    }
+
     private static string FormatOverviewVirtualDisplayResolutionLabel(string resolution)
     {
         return resolution.Equals("2k", StringComparison.OrdinalIgnoreCase) ? "2K" : resolution;
     }
 
-    private static int RecommendedOverviewVideoBitrateMbps(string resolution, string refreshRate)
+    private static int RecommendedOverviewVideoBitrateMbps(string resolution, string refreshRate, bool lanMode)
     {
         var fps = int.TryParse(refreshRate, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedFps)
             ? parsedFps
             : 120;
+
+        if (lanMode)
+        {
+            return resolution.ToLowerInvariant() switch
+            {
+                "720p" => fps >= 90 ? 8 : fps >= 50 ? 5 : 3,
+                "2k" => fps >= 90 ? 24 : fps >= 50 ? 16 : 10,
+                _ => fps >= 90 ? 16 : fps >= 50 ? 10 : 6
+            };
+        }
 
         return resolution.ToLowerInvariant() switch
         {
@@ -6183,6 +6235,11 @@ public sealed partial class MainWindow : Window
             args.Add("--disable-speaker");
         }
 
+        if (_overviewCameraRequestedEnabled)
+        {
+            args.Add("--camera-start-enabled");
+        }
+
         if (!string.IsNullOrWhiteSpace(_boundSpeakerCaptureEndpointId))
         {
             args.Add("--audio-output-loopback-endpoint-id");
@@ -7851,6 +7908,7 @@ public sealed partial class MainWindow : Window
         UpdateOverviewNetworkDiagnostics();
         UpdateOverviewPacketLossDiagnostics(hostRunning);
         UpdateOverviewLatencyDiagnostics(hostRunning);
+        UpdateOverviewVideoLinkCard();
         UpdateStaticDiagnosticsPerformance(hostRunning);
         UpdateStaticDiagnosticsPage();
     }
@@ -14724,6 +14782,11 @@ public sealed partial class MainWindow : Window
             };
         }
 
+        if (line.Contains("[VIDEO MODE]", StringComparison.OrdinalIgnoreCase))
+        {
+            HandleVideoModeHostOutputLine(line);
+        }
+
         if (line.Contains("display mode change ", StringComparison.OrdinalIgnoreCase)
             || line.Contains("display layout mode sync ", StringComparison.OrdinalIgnoreCase))
         {
@@ -15365,7 +15428,75 @@ public sealed partial class MainWindow : Window
             _videoDiagnostics.OutputKbps = outputKbps;
         }
 
+        var modeToken = ExtractLogValue(line, "mode=");
+        if (!string.IsNullOrWhiteSpace(modeToken))
+        {
+            var modeMatch = Regex.Match(
+                modeToken,
+                @"^(?<width>\d+)x(?<height>\d+)@(?<fps>\d+)",
+                RegexOptions.CultureInvariant);
+            if (modeMatch.Success
+                && int.TryParse(modeMatch.Groups["width"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var width)
+                && int.TryParse(modeMatch.Groups["height"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var height)
+                && int.TryParse(modeMatch.Groups["fps"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fps))
+            {
+                _videoDiagnostics.HasLiveVideoMode = true;
+                _videoDiagnostics.LastLiveVideoModeAt = DateTimeOffset.Now;
+                _videoDiagnostics.LiveWidth = width;
+                _videoDiagnostics.LiveHeight = height;
+                _videoDiagnostics.LiveFps = fps;
+                _videoDiagnostics.LiveResolutionPreset = (width, height) switch
+                {
+                    (2560, 1440) => "2k",
+                    (1920, 1080) => "1080p",
+                    (1280, 720) => "720p",
+                    _ => $"{width}x{height}"
+                };
+            }
+        }
+
+        if (TryExtractLogLong(line, "targetBitrate=", out var targetBitrate) && targetBitrate > 0)
+        {
+            _videoDiagnostics.LiveTargetBitrate = (int)Math.Min(int.MaxValue, targetBitrate);
+        }
+
         // The periodic runtime diagnostics timer coalesces encoder and client stats.
+    }
+
+    private void HandleVideoModeHostOutputLine(string line)
+    {
+        if (!TryExtractLogLong(line, "width=", out var width)
+            || !TryExtractLogLong(line, "height=", out var height)
+            || !TryExtractLogLong(line, "fps=", out var fps)
+            || width <= 0
+            || height <= 0
+            || fps <= 0)
+        {
+            return;
+        }
+
+        _videoDiagnostics.HasLiveVideoMode = true;
+        _videoDiagnostics.LastLiveVideoModeAt = DateTimeOffset.Now;
+        _videoDiagnostics.LiveWidth = (int)width;
+        _videoDiagnostics.LiveHeight = (int)height;
+        _videoDiagnostics.LiveFps = (int)fps;
+        if (TryExtractLogLong(line, "ceilingFps=", out var ceilingFps) && ceilingFps > 0)
+        {
+            _videoDiagnostics.LiveCeilingFps = (int)ceilingFps;
+        }
+
+        if (TryExtractLogLong(line, "bitrate=", out var bitrate) && bitrate > 0)
+        {
+            _videoDiagnostics.LiveTargetBitrate = (int)Math.Min(int.MaxValue, bitrate);
+        }
+
+        var preset = ExtractLogValue(line, "preset=");
+        if (!string.IsNullOrWhiteSpace(preset))
+        {
+            _videoDiagnostics.LiveResolutionPreset = preset;
+        }
+
+        UpdateOverviewVideoLinkCard();
     }
 
     private void HandleCameraHostOutputLine(string line)
@@ -15506,7 +15637,7 @@ public sealed partial class MainWindow : Window
             _cameraCapabilities = CameraCapabilitiesSnapshot.Parse(json);
             if (_cameraCapabilities.Current is { } current)
             {
-                ApplyCameraConfigSelectionToDiagnostics(current);
+                ApplyCameraConfigSelectionToDiagnostics(current with { Enabled = _overviewCameraRequestedEnabled });
             }
 
             RefreshOverviewCameraCapabilityOptions(CurrentCameraConfigSelection(_overviewCameraRequestedEnabled));
@@ -17901,8 +18032,33 @@ public sealed partial class MainWindow : Window
 
         public double OutputKbps { get; set; }
 
+        public bool HasLiveVideoMode { get; set; }
+
+        public DateTimeOffset LastLiveVideoModeAt { get; set; }
+
+        public int LiveWidth { get; set; }
+
+        public int LiveHeight { get; set; }
+
+        public int LiveFps { get; set; }
+
+        public int LiveCeilingFps { get; set; }
+
+        public int LiveTargetBitrate { get; set; }
+
+        public string LiveResolutionPreset { get; set; } = string.Empty;
+
         public bool HasRecentVideoStats =>
             HasVideoStats && DateTimeOffset.Now - LastVideoStatsAt <= RecentStatsWindow;
+
+        public bool HasRecentEncoderStats =>
+            HasEncoderStats && DateTimeOffset.Now - LastEncoderStatsAt <= RecentStatsWindow;
+
+        public bool HasActiveLiveVideoMode =>
+            HasLiveVideoMode
+            && (HasRecentEncoderStats
+                || HasRecentVideoStats
+                || DateTimeOffset.Now - LastLiveVideoModeAt <= RecentStatsWindow);
 
         public bool TryGetDroppedFrameRate(out double rate)
         {
@@ -17963,6 +18119,14 @@ public sealed partial class MainWindow : Window
             StreamFps = 0;
             LocalLatencyP95Ms = 0;
             OutputKbps = 0;
+            HasLiveVideoMode = false;
+            LastLiveVideoModeAt = default;
+            LiveWidth = 0;
+            LiveHeight = 0;
+            LiveFps = 0;
+            LiveCeilingFps = 0;
+            LiveTargetBitrate = 0;
+            LiveResolutionPreset = string.Empty;
         }
     }
 

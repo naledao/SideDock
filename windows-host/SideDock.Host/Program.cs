@@ -1,4 +1,4 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.ComponentModel;
@@ -353,7 +353,7 @@ internal static partial class Program
         Console.WriteLine($"链路容量: nv12Pool={options.Nv12PoolSize} encodedPacketQueue={options.EncodedPacketQueue}");
         Console.WriteLine($"Android 合成鼠标大小: {options.AndroidCursorScalePercent}%");
         Console.WriteLine($"音频能力: microphone={(options.AudioDeviceEnabled && options.MicrophoneEnabled ? "enabled" : "disabled")} speaker={(options.AudioDeviceEnabled && options.SpeakerEnabled ? "enabled" : "disabled")}");
-        Console.WriteLine($"摄像头能力: {(options.CameraEnabled ? "enabled" : "disabled")} {options.CameraWidth}x{options.CameraHeight}@{options.CameraFps} {options.CameraCodec} facing={options.CameraFacing}");
+        Console.WriteLine($"摄像头能力: {(options.CameraEnabled ? (options.CameraStartEnabled ? "enabled" : "standby") : "disabled")} {options.CameraWidth}x{options.CameraHeight}@{options.CameraFps} {options.CameraCodec} facing={options.CameraFacing}");
         if (!string.IsNullOrWhiteSpace(options.CameraReplayFilePath))
         {
             Console.WriteLine($"摄像头回放输入: {options.CameraReplayFilePath}");
@@ -1060,7 +1060,7 @@ internal static partial class Program
         public static CameraRuntimeConfig FromOptions(HostOptions options)
         {
             return new CameraRuntimeConfig(
-                options.CameraEnabled,
+                options.CameraEnabled && options.CameraStartEnabled,
                 options.CameraPort,
                 options.CameraWidth,
                 options.CameraHeight,
@@ -2543,7 +2543,33 @@ internal static partial class Program
             switch (message.Type)
             {
                 case "hello":
+                    _networkQualityState.ResetForNewSession();
+                    var helloDisplayHz = 0;
+                    if (message.Payload is JsonObject helloPayload)
+                    {
+                        helloDisplayHz = (int)ReadLong(helloPayload, "displayRefreshHz");
+                        if (helloDisplayHz > 0)
+                        {
+                            _networkQualityState.UpdateDisplayRefreshHz(helloDisplayHz);
+                        }
+                    }
+
+                    var sessionTargetFps = helloDisplayHz >= 30
+                        ? AdaptiveFrameRateController.ClampFpsToDisplayRefresh(_videoModeState.CeilingFps, helloDisplayHz)
+                        : _videoModeState.CeilingFps;
+                    if (sessionTargetFps != _videoModeState.Current.Fps)
+                    {
+                        var beforeSessionMode = _videoModeState.Current;
+                        var nextSessionMode = _videoModeState.SetAdaptiveFps(beforeSessionMode.Width, beforeSessionMode.Height, sessionTargetFps);
+                        Log(
+                            Scope,
+                            $"session start fps {beforeSessionMode.Fps}->{nextSessionMode.Fps} ceiling={_videoModeState.CeilingFps} displayRefreshHz={helloDisplayHz} bitrate={nextSessionMode.Bitrate}");
+                    }
+
                     var helloVideoMode = _videoModeState.Current;
+                    Log(
+                        "VIDEO MODE",
+                        $"width={helloVideoMode.Width} height={helloVideoMode.Height} fps={helloVideoMode.Fps} ceilingFps={_videoModeState.CeilingFps} preset={helloVideoMode.ResolutionPreset} bitrate={helloVideoMode.Bitrate}");
                     var cameraConfig = _cameraRuntimeState.Current.WithEffectiveEnabled(_options);
                     await connection.SendAsync("hello_ack", new JsonObject
                     {
@@ -2703,6 +2729,10 @@ internal static partial class Program
                     LogVideoStats(message);
                     break;
 
+                case "video_keyframe_request":
+                    HandleVideoKeyFrameRequest(message);
+                    break;
+
                 case "close":
                     Log(Scope, "收到 close，准备断开");
                     await _connectionCts.CancelAsync();
@@ -2711,6 +2741,18 @@ internal static partial class Program
                 default:
                     Log(Scope, $"未知消息类型: {message.Type}");
                     break;
+            }
+        }
+
+        private void HandleVideoKeyFrameRequest(ProtocolMessage message)
+        {
+            var reason = message.Payload is JsonObject payload
+                && payload.TryGetPropertyValue("reason", out var reasonNode)
+                ? reasonNode?.GetValue<string>() ?? string.Empty
+                : string.Empty;
+            if (RequestVideoKeyFrame(reason))
+            {
+                Log(Scope, $"video keyframe requested reason={reason}");
             }
         }
 
@@ -3218,6 +3260,15 @@ internal static partial class Program
                 : success ? height : currentMode.Height;
             var streamFps = refreshHz > 0 ? refreshHz : currentMode.Fps;
             var appliedMode = _videoModeState.Set(streamWidth, streamHeight, streamFps);
+            var androidDisplayHz = _networkQualityState.Current.DisplayRefreshHz;
+            if (androidDisplayHz >= 30)
+            {
+                var cappedFps = AdaptiveFrameRateController.ClampFpsToDisplayRefresh(appliedMode.Fps, androidDisplayHz);
+                if (cappedFps < appliedMode.Fps)
+                {
+                    appliedMode = _videoModeState.SetAdaptiveFps(streamWidth, streamHeight, cappedFps);
+                }
+            }
 
             Log(
                 Scope,
@@ -3327,6 +3378,8 @@ internal static partial class Program
             var layout = _displayLayoutProvider.GetLayout(force);
             if (layout is null)
             {
+                _lastObservedDisplayMode = null;
+                _lastPublishedMetrics = null;
                 if (force)
                 {
                     await connection.SendAsync("cursor_error", new JsonObject
@@ -3340,11 +3393,13 @@ internal static partial class Program
             }
 
             var previousObservedMode = _lastObservedDisplayMode;
+            var displayBecameAvailable = previousObservedMode is null && !force;
             _lastObservedDisplayMode = new DisplayModeRequest(layout.Width, layout.Height, layout.RefreshRate);
+            var previousVideoMode = _videoModeState.Current;
             var videoMode = await SynchronizeVideoModeWithDisplayLayoutAsync(
                 connection,
                 layout,
-                _videoModeState.Current,
+                previousVideoMode,
                 previousObservedMode,
                 cancellationToken);
             var metrics = layout.ToMetrics(videoMode.Width, videoMode.Height);
@@ -3362,6 +3417,24 @@ internal static partial class Program
                 ["visible"] = false,
                 ["source"] = "local-overlay"
             }, cancellationToken);
+
+            if (displayBecameAvailable && videoMode.Equals(previousVideoMode))
+            {
+                Log(
+                    Scope,
+                    $"display became available; notifying video_start {videoMode.Width}x{videoMode.Height}@{videoMode.Fps}");
+                await connection.SendAsync("video_start", new JsonObject
+                {
+                    ["videoPort"] = _options.VideoPort,
+                    ["width"] = videoMode.Width,
+                    ["height"] = videoMode.Height,
+                    ["fps"] = videoMode.Fps,
+                    ["codec"] = "video/avc",
+                    ["format"] = "annexb",
+                    ["displayRefreshHz"] = layout.RefreshRate,
+                    ["source"] = "display-became-available"
+                }, cancellationToken);
+            }
         }
 
         private async ValueTask<VideoMode> SynchronizeVideoModeWithDisplayLayoutAsync(
@@ -3381,14 +3454,25 @@ internal static partial class Program
                     || previousObservedMode.Height != layout.Height
                     || Math.Abs(previousObservedMode.RefreshHz - layout.RefreshRate) > 1);
             var sizeMismatch = currentMode.Width != layout.Width || currentMode.Height != layout.Height;
+            var targetFps = layout.RefreshRate;
+            var androidDisplayHz = _networkQualityState.Current.DisplayRefreshHz;
+            if (androidDisplayHz >= 30)
+            {
+                targetFps = AdaptiveFrameRateController.ClampFpsToDisplayRefresh(targetFps, androidDisplayHz);
+            }
+
             var refreshMismatchFromDisplayChange = displayModeChanged
-                && Math.Abs(currentMode.Fps - layout.RefreshRate) > 1;
+                && Math.Abs(currentMode.Fps - targetFps) > 1;
             if (!sizeMismatch && !refreshMismatchFromDisplayChange)
             {
                 return currentMode;
             }
 
             var synchronizedMode = _videoModeState.Set(layout.Width, layout.Height, layout.RefreshRate);
+            if (targetFps < synchronizedMode.Fps)
+            {
+                synchronizedMode = _videoModeState.SetAdaptiveFps(layout.Width, layout.Height, targetFps);
+            }
             _lastPublishedMetrics = null;
             Log(
                 Scope,
@@ -5949,10 +6033,12 @@ internal static partial class Program
         private static readonly TimeSpan SocketWriteTimeout = TimeSpan.FromSeconds(1);
         private static readonly object DumpFileLock = new();
         private static readonly HashSet<string> InitializedDumpPaths = new(StringComparer.OrdinalIgnoreCase);
-        private readonly AdaptiveFrameRateController _adaptiveController = new(videoModeState, controlPublisher, options.VideoPort, $"VIDEO {connectionId}", networkQualityState);
+        private readonly AdaptiveFrameRateController _adaptiveController = new(videoModeState, controlPublisher, options.VideoPort, $"VIDEO {connectionId}", networkQualityState, options.ConnectionMode);
         private readonly IAdaptiveVideoStatsSource? _adaptiveStatsSource = videoSource as IAdaptiveVideoStatsSource;
         private readonly LatestFrameQueue<EncodedVideoPacket> _sendQueue = new(
-            Math.Max(1, options.EncodedPacketQueue),
+            options.ConnectionMode == ConnectionMode.Lan
+                ? Math.Max(8, options.EncodedPacketQueue)
+                : Math.Max(1, options.EncodedPacketQueue),
             singleReader: true,
             singleWriter: true);
         private readonly PipelineStageStats _sendStageStats = new("send");
@@ -5960,7 +6046,10 @@ internal static partial class Program
         public async Task RunAsync(CancellationToken cancellationToken)
         {
             client.NoDelay = true;
-            client.SendBufferSize = 1024 * 1024;
+            client.SendBufferSize = options.ConnectionMode == ConnectionMode.Lan
+                ? 512 * 1024
+                : 1024 * 1024;
+            networkQualityState.ResetForNewSession();
 
             await using var activeStream = stream;
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -6101,6 +6190,7 @@ internal static partial class Program
                     if (dropped > 0)
                     {
                         _sendStageStats.RecordDropped(dropped);
+                        RequestVideoKeyFrame("host_send_queue_drop");
                         if (videoSource is IVideoSendStatsSink sendStatsSink)
                         {
                             sendStatsSink.RecordDropped(dropped);
@@ -6154,23 +6244,37 @@ internal static partial class Program
 
         public static async ValueTask WriteAsync(Stream stream, EncodedVideoPacket packet, CancellationToken cancellationToken)
         {
-            var header = new byte[HeaderSize];
-            Magic.CopyTo(header, 0);
-            header[4] = 2;
-            header[5] = packet.IsKeyFrame ? (byte)1 : (byte)0;
-            header[6] = (byte)packet.FrameKind;
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), unchecked((uint)packet.Sequence));
-            BinaryPrimitives.WriteInt64LittleEndian(header.AsSpan(12, 8), packet.TimestampMs);
-            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(20, 4), packet.Payload.Length);
+            var payload = H264SpsLowLatencyPatcher.PatchAnnexBIfNeeded(packet.Payload, packet.IsKeyFrame);
+            var totalLength = HeaderSize + ExtendedHeaderSize + payload.Length;
+            var buffer = ArrayPool<byte>.Shared.Rent(totalLength);
+            try
+            {
+                FillBuffer(buffer.AsSpan(0, totalLength), packet, payload);
+                await stream.WriteAsync(buffer.AsMemory(0, totalLength), cancellationToken);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        }
 
-            var extendedHeader = new byte[ExtendedHeaderSize];
-            BinaryPrimitives.WriteInt64LittleEndian(extendedHeader.AsSpan(0, 8), packet.SourceSequence);
-            BinaryPrimitives.WriteInt32LittleEndian(extendedHeader.AsSpan(8, 4), Math.Max(0, (int)Math.Round(packet.SourceAgeMs)));
-            BinaryPrimitives.WriteInt32LittleEndian(extendedHeader.AsSpan(12, 4), Math.Max(0, (int)Math.Round(packet.EncodeMs * 1000.0)));
+        private static void FillBuffer(Span<byte> span, EncodedVideoPacket packet, byte[] payload)
+        {
+            Magic.CopyTo(span);
+            span[4] = 2;
+            span[5] = packet.IsKeyFrame ? (byte)1 : (byte)0;
+            span[6] = (byte)packet.FrameKind;
+            span[7] = 0;
+            BinaryPrimitives.WriteUInt32LittleEndian(span.Slice(8, 4), unchecked((uint)packet.Sequence));
+            BinaryPrimitives.WriteInt64LittleEndian(span.Slice(12, 8), packet.TimestampMs);
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(20, 4), payload.Length);
 
-            await stream.WriteAsync(header, cancellationToken);
-            await stream.WriteAsync(extendedHeader, cancellationToken);
-            await stream.WriteAsync(packet.Payload, cancellationToken);
+            var ext = span.Slice(HeaderSize, ExtendedHeaderSize);
+            BinaryPrimitives.WriteInt64LittleEndian(ext.Slice(0, 8), packet.SourceSequence);
+            BinaryPrimitives.WriteInt32LittleEndian(ext.Slice(8, 4), Math.Max(0, (int)Math.Round(packet.SourceAgeMs)));
+            BinaryPrimitives.WriteInt32LittleEndian(ext.Slice(12, 4), Math.Max(0, (int)Math.Round(packet.EncodeMs * 1000.0)));
+
+            payload.CopyTo(span.Slice(HeaderSize + ExtendedHeaderSize));
         }
     }
 
@@ -7261,7 +7365,7 @@ internal static partial class Program
                 {
                     var snapshot = _stats.SnapshotAndResetWindow();
                     _latestEncoderSnapshot = snapshot;
-                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0}");
+                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0} mode={_options.VideoWidth}x{_options.VideoHeight}@{_options.VideoFps} targetBitrate={_options.VideoBitrate}");
                     var payload = CreateEncoderStatsPayload(snapshot, gpuPath: false);
                     AddEncoderTuningPayload(payload, _options);
                     await _controlPublisher.PublishAsync("encoder_stats", payload, cancellationToken);
@@ -7568,7 +7672,7 @@ internal static partial class Program
                 {
                     var snapshot = _stats.SnapshotAndResetWindow();
                     _latestEncoderSnapshot = snapshot;
-                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0}");
+                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0} mode={_options.VideoWidth}x{_options.VideoHeight}@{_options.VideoFps} targetBitrate={_options.VideoBitrate}");
                     var payload = CreateEncoderStatsPayload(snapshot, gpuPath: false);
                     AddEncoderTuningPayload(payload, _options);
                     payload["source"] = "synthetic-nv12";
@@ -8237,7 +8341,7 @@ internal static partial class Program
                 {
                     var snapshot = _stats.SnapshotAndResetWindow();
                     _latestEncoderSnapshot = snapshot;
-                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0}");
+                    Log($"ENCODER {_connectionId}", $"stats generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0} mode={_options.VideoWidth}x{_options.VideoHeight}@{_options.VideoFps} targetBitrate={_options.VideoBitrate}");
                     var payload = CreateEncoderStatsPayload(snapshot, gpuPath: false);
                     AddEncoderTuningPayload(payload, _options);
                     await _controlPublisher.PublishAsync("encoder_stats", payload, cancellationToken);
@@ -9239,7 +9343,7 @@ internal static partial class Program
                     var convertSnapshot = _convertStageStats.SnapshotAndResetWindow();
                     var encodeSnapshot = _encodeStageStats.SnapshotAndResetWindow();
                     MaybeRestartEncoderForCadenceLoss(snapshot);
-                    Log($"ENCODER {_connectionId}", $"stats fallback={EncoderFallbackName} generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms maxEncode={snapshot.MaxEncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0} pipeline {FormatPipelineStageForLog(acquireSnapshot)} {FormatPipelineStageForLog(convertSnapshot)} {FormatPipelineStageForLog(encodeSnapshot)}");
+                    Log($"ENCODER {_connectionId}", $"stats fallback={EncoderFallbackName} generated={snapshot.FramesGenerated} encoded={snapshot.FramesEncoded} sent={snapshot.FramesSent} dropped={snapshot.FramesDropped} late={snapshot.LateFrames} streamFps={snapshot.StreamFps:F1} localLatencyP95={snapshot.P95LocalLatencyMs:F1}ms new={snapshot.NewFramesSent} repeat={snapshot.RepeatFramesSent} avgFrameInterval={snapshot.P50FrameIntervalMs:F2}/{snapshot.P95FrameIntervalMs:F2}/{snapshot.P99FrameIntervalMs:F2}ms avgEncode={snapshot.AvgEncodeMs:F1}ms p95Encode={snapshot.P95EncodeMs:F1}ms p99Encode={snapshot.P99EncodeMs:F1}ms maxEncode={snapshot.MaxEncodeMs:F1}ms avgSend={snapshot.AvgSendMs:F1}ms p95Send={snapshot.P95SendMs:F1}ms kbps={snapshot.OutputKbps:F0} mode={_options.VideoWidth}x{_options.VideoHeight}@{_options.VideoFps} targetBitrate={_options.VideoBitrate} pipeline {FormatPipelineStageForLog(acquireSnapshot)} {FormatPipelineStageForLog(convertSnapshot)} {FormatPipelineStageForLog(encodeSnapshot)}");
                     var encoderStatsPayload = CreateEncoderStatsPayload(snapshot, gpuPath: true);
                     AddEncoderTuningPayload(encoderStatsPayload, _options);
                     AddEncoderPathPayload(encoderStatsPayload);
@@ -11903,11 +12007,19 @@ internal static partial class Program
             }
 
             var tuning = _options.EncoderTuning;
+            var vbvBufferBytes = (uint)Math.Max(
+                128 * 1024,
+                _options.ConnectionMode == ConnectionMode.Lan
+                    ? tuning.Bitrate / 8 / 3
+                    : tuning.BufferSize / 8);
             TrySetCodecValue(codecApi, Native.CODECAPI_AVLowLatencyMode, Variant.FromBool(tuning.LowLatency));
             TrySetCodecValue(codecApi, Native.CODECAPI_AVEncCommonRateControlMode, Variant.FromUInt32(Native.eAVEncCommonRateControlMode_CBR));
             TrySetCodecValue(codecApi, Native.CODECAPI_AVEncCommonMeanBitRate, Variant.FromUInt32((uint)tuning.Bitrate));
+            TrySetCodecValue(codecApi, Native.CODECAPI_AVEncCommonMaxBitRate, Variant.FromUInt32((uint)tuning.MaxBitrate));
+            TrySetCodecValue(codecApi, Native.CODECAPI_AVEncCommonBufferSize, Variant.FromUInt32(vbvBufferBytes));
             TrySetCodecValue(codecApi, Native.CODECAPI_AVEncMPVGOPSize, Variant.FromUInt32((uint)tuning.Gop));
             TrySetCodecValue(codecApi, Native.CODECAPI_AVEncMPVDefaultBPictureCount, Variant.FromUInt32((uint)tuning.BFrames));
+            TrySetCodecValue(codecApi, Native.CODECAPI_AVEncVideoMaxNumRefFrame, Variant.FromUInt32(1u));
             TrySetCodecValue(codecApi, Native.CODECAPI_AVEncMPVProfile, Variant.FromUInt32((uint)tuning.ProfileValue));
         }
 
@@ -11982,7 +12094,7 @@ internal static partial class Program
             ApplyInputSampleTiming(sample, frameId);
 
             var gop = _options.EncoderTuning.Gop;
-            if (frameId == 0 || (gop > 0 && frameId % gop == 0))
+            if (frameId == 0 || (gop > 0 && frameId % gop == 0) || ConsumeVideoKeyFrameRequest())
             {
                 SetUInt32((IMFAttributes)sample, Native.MFSampleExtension_VideoEncodePictureType, Native.eAVEncH264PictureType_IDR);
                 ForceNextKeyFrame();
@@ -12005,7 +12117,7 @@ internal static partial class Program
                 ApplyInputSampleTiming(sample, frameId);
 
                 var gop = _options.EncoderTuning.Gop;
-                if (frameId == 0 || (gop > 0 && frameId % gop == 0))
+                if (frameId == 0 || (gop > 0 && frameId % gop == 0) || ConsumeVideoKeyFrameRequest())
                 {
                     SetUInt32((IMFAttributes)sample, Native.MFSampleExtension_VideoEncodePictureType, Native.eAVEncH264PictureType_IDR);
                     ForceNextKeyFrame();
@@ -13368,8 +13480,11 @@ internal static partial class Program
             public static Guid CODECAPI_AVLowLatencyMode = new("9C27891A-ED7A-40E1-88E8-B22727A024EE");
             public static Guid CODECAPI_AVEncCommonRateControlMode = new("1C0608E9-370C-4710-8A58-CB6181C42423");
             public static Guid CODECAPI_AVEncCommonMeanBitRate = new("F7222374-2144-4815-B550-A37F8E12EE52");
+            public static Guid CODECAPI_AVEncCommonMaxBitRate = new("9651EAE4-39B9-4EBF-85EF-D7F444EC7465");
+            public static Guid CODECAPI_AVEncCommonBufferSize = new("0DB96574-B6A4-4C8B-8106-3773DE0310CD");
             public static Guid CODECAPI_AVEncMPVGOPSize = new("95F31B26-95A4-41AA-9303-246A7FC6EEF1");
             public static Guid CODECAPI_AVEncMPVDefaultBPictureCount = new("8D390AAC-DC5C-4200-B57F-814D04BABAB2");
+            public static Guid CODECAPI_AVEncVideoMaxNumRefFrame = new("964829ED-94F9-43B4-B74D-EF40944B69A0");
             public static Guid CODECAPI_AVEncMPVProfile = new("DABB534A-1D99-4284-975A-D90E2239BAA1");
             public static Guid CODECAPI_AVEncVideoForceKeyFrame = new("398C1B98-8353-475A-9EF2-8F265D260345");
 
@@ -14900,21 +15015,88 @@ internal static partial class Program
         }
     }
 
+    private static int _pendingVideoKeyFrameRequest;
+    private static long _lastVideoKeyFrameRequestTick;
+
+    private static bool RequestVideoKeyFrame(string reason)
+    {
+        var now = Environment.TickCount64;
+        var previous = Volatile.Read(ref _lastVideoKeyFrameRequestTick);
+        if (previous > 0 && now - previous < 600)
+        {
+            return false;
+        }
+
+        Volatile.Write(ref _lastVideoKeyFrameRequestTick, now);
+        Volatile.Write(ref _pendingVideoKeyFrameRequest, 1);
+        return true;
+    }
+
+    private static bool ConsumeVideoKeyFrameRequest()
+    {
+        return Interlocked.Exchange(ref _pendingVideoKeyFrameRequest, 0) != 0;
+    }
+
     private sealed class NetworkQualityState
     {
+        private readonly object _lock = new();
         private NetworkQualitySnapshot _latest = NetworkQualitySnapshot.Empty;
 
-        public NetworkQualitySnapshot Current => Volatile.Read(ref _latest);
+        public NetworkQualitySnapshot Current
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _latest;
+                }
+            }
+        }
+
+        public void UpdateDisplayRefreshHz(int displayRefreshHz)
+        {
+            if (displayRefreshHz <= 0)
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                _latest = _latest with { DisplayRefreshHz = displayRefreshHz };
+            }
+        }
+
+        public void ResetForNewSession()
+        {
+            lock (_lock)
+            {
+                var displayHz = _latest.DisplayRefreshHz;
+                _latest = NetworkQualitySnapshot.Empty with { DisplayRefreshHz = displayHz };
+            }
+        }
 
         public void Update(JsonObject payload)
         {
-            Volatile.Write(ref _latest, new NetworkQualitySnapshot(
-                ReadLongValue(payload, "roughLatencyMs"),
-                ReadDoubleValue(payload, "p95QueueToRenderMs"),
-                ReadDoubleValue(payload, "p99QueueToRenderMs"),
-                ReadLongValue(payload, "decodeErrors"),
-                ReadLongValue(payload, "videoReconnects"),
-                DateTimeOffset.UtcNow));
+            var droppedFrames = ReadLongValue(payload, "droppedFrames");
+            var displayHz = (int)Math.Round(ReadDoubleValue(payload, "displayRefreshHz"));
+            lock (_lock)
+            {
+                var droppedDelta = droppedFrames >= _latest.DroppedFrames
+                    ? droppedFrames - _latest.DroppedFrames
+                    : 0;
+                var effectiveDisplayHz = displayHz > 0 ? displayHz : _latest.DisplayRefreshHz;
+                _latest = new NetworkQualitySnapshot(
+                    ReadLongValue(payload, "roughLatencyMs"),
+                    ReadDoubleValue(payload, "p95QueueToRenderMs"),
+                    ReadDoubleValue(payload, "p99QueueToRenderMs"),
+                    ReadLongValue(payload, "decodeErrors"),
+                    ReadLongValue(payload, "videoReconnects"),
+                    droppedFrames,
+                    droppedDelta,
+                    ReadDoubleValue(payload, "decodeFps"),
+                    effectiveDisplayHz,
+                    DateTimeOffset.UtcNow);
+            }
         }
 
         private static long ReadLongValue(JsonObject payload, string name)
@@ -14942,43 +15124,66 @@ internal static partial class Program
         double P99QueueToRenderMs,
         long DecodeErrors,
         long Reconnects,
+        long DroppedFrames,
+        long DroppedDelta,
+        double DecodeFps,
+        int DisplayRefreshHz,
         DateTimeOffset ObservedAt)
     {
-        public static NetworkQualitySnapshot Empty { get; } = new(0, 0, 0, 0, 0, DateTimeOffset.MinValue);
+        public static NetworkQualitySnapshot Empty { get; } = new(0, 0, 0, 0, 0, 0, 0, 0, 0, DateTimeOffset.MinValue);
 
         public bool IsRecent(DateTimeOffset now) => now - ObservedAt <= TimeSpan.FromSeconds(3);
     }
 
     private sealed class AdaptiveFrameRateController
     {
-        private static readonly int[] FrameRateLevels = [120, 90, 72];
+        private static readonly int[] FrameRateLevels = [120, 90, 72, 60, 45, 30];
         private readonly object _lock = new();
         private readonly VideoModeState _videoModeState;
         private readonly ControlMessagePublisher _controlPublisher;
         private readonly int _videoPort;
         private readonly string _scope;
         private readonly NetworkQualityState _networkQualityState;
+        private readonly ConnectionMode _connectionMode;
         private CaptureStatsSnapshot? _latestCaptureSnapshot;
         private RealtimeEncoderStatsSnapshot? _latestEncoderSnapshot;
         private RealtimeEncoderStatsSnapshot? _lastEvaluatedEncoderSnapshot;
         private int _currentLevelIndex;
-        private int _badWindowStreak;
-        private int _goodWindowStreak;
-        private DateTimeOffset _lastChangeAt = DateTimeOffset.MinValue;
+        private DateTimeOffset _lastChangeAt = DateTimeOffset.UtcNow;
 
         public AdaptiveFrameRateController(
             VideoModeState videoModeState,
             ControlMessagePublisher controlPublisher,
             int videoPort,
             string scope,
-            NetworkQualityState networkQualityState)
+            NetworkQualityState networkQualityState,
+            ConnectionMode connectionMode)
         {
             _videoModeState = videoModeState;
             _controlPublisher = controlPublisher;
             _videoPort = videoPort;
             _scope = scope;
             _networkQualityState = networkQualityState;
+            _connectionMode = connectionMode;
             _currentLevelIndex = LevelIndexFor(videoModeState.Current.Fps);
+        }
+
+        public static int ClampFpsToDisplayRefresh(int requestedFps, int displayRefreshHz)
+        {
+            if (displayRefreshHz < 30 || requestedFps <= displayRefreshHz + 5)
+            {
+                return requestedFps;
+            }
+
+            foreach (var level in FrameRateLevels)
+            {
+                if (level <= displayRefreshHz + 5 && level <= requestedFps)
+                {
+                    return level;
+                }
+            }
+
+            return FrameRateLevels[^1];
         }
 
         public bool IsEnabled
@@ -15034,16 +15239,12 @@ internal static partial class Program
             if (liveIndex < 0)
             {
                 _currentLevelIndex = -1;
-                _badWindowStreak = 0;
-                _goodWindowStreak = 0;
                 return null;
             }
 
             if (_currentLevelIndex != liveIndex)
             {
                 _currentLevelIndex = liveIndex;
-                _badWindowStreak = 0;
-                _goodWindowStreak = 0;
             }
 
             if (_currentLevelIndex < 0 || encoderSnapshot.FramesEncoded < 12)
@@ -15052,69 +15253,45 @@ internal static partial class Program
             }
 
             var now = DateTimeOffset.UtcNow;
-            if (now - _lastChangeAt < TimeSpan.FromSeconds(5))
-            {
-                return null;
-            }
-
-            var captureSnapshot = _latestCaptureSnapshot;
             var networkSnapshot = _networkQualityState.Current;
-            var networkOverloaded = IsNetworkOverloaded(networkSnapshot, now);
-            var overloaded = networkOverloaded || IsOverloaded(captureSnapshot, encoderSnapshot, currentMode.Fps);
-            var idle = IsIdle(captureSnapshot, encoderSnapshot, currentMode.Fps);
-            var healthy = IsNetworkHealthy(networkSnapshot, now)
-                && IsHealthy(captureSnapshot, encoderSnapshot, currentMode.Fps);
-
-            if ((_currentLevelIndex < FrameRateLevels.Length - 1) && (overloaded || idle))
+            var ceilingFps = _videoModeState.CeilingFps;
+            if (networkSnapshot.DisplayRefreshHz >= 30)
             {
-                _badWindowStreak++;
-                _goodWindowStreak = 0;
-                var immediate = encoderSnapshot.FramesDropped > 0
-                    || encoderSnapshot.LateFrames > Math.Max(2, currentMode.Fps / 20)
-                    || encoderSnapshot.P99EncodeMs >= 12.0
-                    || encoderSnapshot.P99SendMs >= 8.0
-                    || (networkOverloaded && networkSnapshot.RoughLatencyMs >= 180)
-                    || (captureSnapshot is not null && captureSnapshot.CaptureErrors > 0);
-
-                if (_badWindowStreak >= 2 || immediate)
-                {
-                    _currentLevelIndex++;
-                    _lastChangeAt = now;
-                    _badWindowStreak = 0;
-                    return new AdaptiveDecision(
-                        currentMode,
-                        FrameRateLevels[_currentLevelIndex],
-                        networkOverloaded ? "network_congestion" : overloaded ? "encode_pressure" : "static_scene");
-                }
+                ceilingFps = ClampFpsToDisplayRefresh(ceilingFps, networkSnapshot.DisplayRefreshHz);
             }
-            else if (_currentLevelIndex > 0 && healthy && encoderSnapshot.NewFramesSent >= encoderSnapshot.RepeatFramesSent)
-            {
-                _goodWindowStreak++;
-                _badWindowStreak = 0;
 
-                if (_goodWindowStreak >= 5)
-                {
-                    _currentLevelIndex--;
-                    _lastChangeAt = now;
-                    _goodWindowStreak = 0;
-                    return new AdaptiveDecision(
-                        currentMode,
-                        FrameRateLevels[_currentLevelIndex],
-                        "stable_recovery");
-                }
-            }
-            else
+            var targetLevelIndex = LevelIndexForCeiling(ceilingFps);
+            if (_currentLevelIndex != targetLevelIndex)
             {
-                _badWindowStreak = 0;
-                _goodWindowStreak = 0;
+                var reason = _currentLevelIndex < targetLevelIndex ? "display_refresh_cap" : "display_refresh_max";
+                _currentLevelIndex = targetLevelIndex;
+                _lastChangeAt = now;
+                return new AdaptiveDecision(
+                    currentMode,
+                    FrameRateLevels[_currentLevelIndex],
+                    reason);
             }
 
             return null;
         }
 
+        private static int LevelIndexForCeiling(int ceilingFps)
+        {
+            for (var index = 0; index < FrameRateLevels.Length; index++)
+            {
+                if (FrameRateLevels[index] <= ceilingFps)
+                {
+                    return index;
+                }
+            }
+
+            return FrameRateLevels.Length - 1;
+        }
+
         private async ValueTask ApplyDecisionAsync(AdaptiveDecision decision, CancellationToken cancellationToken)
         {
-            var changedMode = _videoModeState.Set(decision.PreviousMode.Width, decision.PreviousMode.Height, decision.NextFps);
+            var changedMode = _videoModeState.SetAdaptiveFps(decision.PreviousMode.Width, decision.PreviousMode.Height, decision.NextFps);
+            _networkQualityState.ResetForNewSession();
             Log(
                 _scope,
                 $"adaptive fps {decision.PreviousMode.Fps}->{changedMode.Fps} reason={decision.Reason} " +
@@ -15158,24 +15335,47 @@ internal static partial class Program
                 || capturePressure;
         }
 
-        private static bool IsNetworkOverloaded(NetworkQualitySnapshot snapshot, DateTimeOffset now)
+        private static bool IsNetworkOverloaded(
+            NetworkQualitySnapshot snapshot,
+            int currentFps,
+            DateTimeOffset now,
+            ConnectionMode connectionMode)
         {
-            return snapshot.IsRecent(now)
-                && ((snapshot.RoughLatencyMs > 0 && snapshot.RoughLatencyMs >= 120)
-                    || snapshot.P95QueueToRenderMs >= 70
-                    || snapshot.P99QueueToRenderMs >= 120);
+            if (!snapshot.IsRecent(now))
+            {
+                return false;
+            }
+
+            var isLan = connectionMode == ConnectionMode.Lan;
+            var roughLatencyLimit = isLan ? 160 : 120;
+            var p95Limit = isLan ? 115 : 70;
+            var p99Limit = isLan ? 170 : 120;
+            var decoderLagging = snapshot.DecodeFps > 0 && snapshot.DecodeFps < currentFps * 0.75;
+            return (snapshot.RoughLatencyMs > 0 && snapshot.RoughLatencyMs >= roughLatencyLimit)
+                || snapshot.P95QueueToRenderMs >= p95Limit
+                || snapshot.P99QueueToRenderMs >= p99Limit
+                || snapshot.DroppedDelta >= 5
+                || decoderLagging;
         }
 
-        private static bool IsNetworkHealthy(NetworkQualitySnapshot snapshot, DateTimeOffset now)
+        private static bool IsNetworkHealthy(
+            NetworkQualitySnapshot snapshot,
+            DateTimeOffset now,
+            ConnectionMode connectionMode)
         {
             if (!snapshot.IsRecent(now))
             {
                 return true;
             }
 
-            return (snapshot.RoughLatencyMs <= 0 || snapshot.RoughLatencyMs < 70)
-                && snapshot.P95QueueToRenderMs < 35
-                && snapshot.P99QueueToRenderMs < 70;
+            var isLan = connectionMode == ConnectionMode.Lan;
+            var roughHealthyLimit = isLan ? 95 : 70;
+            var p95HealthyLimit = isLan ? 55 : 35;
+            var p99HealthyLimit = isLan ? 95 : 70;
+            return (snapshot.RoughLatencyMs <= 0 || snapshot.RoughLatencyMs < roughHealthyLimit)
+                && snapshot.P95QueueToRenderMs < p95HealthyLimit
+                && snapshot.P99QueueToRenderMs < p99HealthyLimit
+                && snapshot.DroppedDelta == 0;
         }
 
         private static bool IsIdle(
@@ -16154,14 +16354,24 @@ internal static partial class Program
             new("1080p", 1920, 1080, 8_000_000, 14_000_000, 28_000_000, 60),
             new("2k", 2560, 1440, 16_000_000, 28_000_000, 56_000_000, 120)
         ];
+        private static readonly H264ResolutionTuning[] LanResolutionTunings =
+        [
+            new("720p", 1280, 720, 3_000_000, 5_000_000, 8_000_000, 60),
+            new("1080p", 1920, 1080, 6_000_000, 10_000_000, 16_000_000, 60),
+            new("2k", 2560, 1440, 10_000_000, 16_000_000, 24_000_000, 60)
+        ];
 
         public int BitrateDeltaFromLegacy => Bitrate - LegacyAutoBitrate;
 
         public static H264EncoderTuning FromOptions(HostOptions options)
         {
-            var recommendedBitrate = RecommendedBitrateForMode(options.VideoWidth, options.VideoHeight, options.VideoFps);
+            var recommendedBitrate = RecommendedBitrateForMode(
+                options.VideoWidth,
+                options.VideoHeight,
+                options.VideoFps,
+                options.ConnectionMode);
             var legacyAutoBitrate = LegacyAutoBitrateForMode(options.VideoWidth, options.VideoHeight, options.VideoFps);
-            var recommendedGop = RecommendedGop(options.VideoWidth, options.VideoHeight, options.VideoFps);
+            var recommendedGop = RecommendedGop(options.VideoWidth, options.VideoHeight, options.VideoFps, options.ConnectionMode);
             var bitrate = options.AutoVideoBitrate ? recommendedBitrate : options.VideoBitrate;
             var gop = options.AutoVideoGop ? recommendedGop : options.VideoGop;
             var resolutionPreset = ResolutionPresetNameFor(options.VideoWidth, options.VideoHeight);
@@ -16185,23 +16395,34 @@ internal static partial class Program
                 options.AutoVideoGop ? "preset" : "manual");
         }
 
-        public static int RecommendedBitrateForMode(int width, int height, int fps)
+        public static int RecommendedBitrateForMode(
+            int width,
+            int height,
+            int fps,
+            ConnectionMode connectionMode = ConnectionMode.Usb)
         {
-            var preset = FindResolutionTuning(width, height);
+            var preset = FindResolutionTuning(width, height, connectionMode);
             if (preset is not null)
             {
                 return SelectBitrateForFps(preset, fps);
             }
 
             var pixelsPerSecond = width * (double)height * Math.Max(1, fps);
-            var bitsPerPixel = fps >= 90 ? 0.11 : fps >= 50 ? 0.115 : 0.14;
+            var bitsPerPixel = connectionMode == ConnectionMode.Lan
+                ? (fps >= 90 ? 0.065 : fps >= 50 ? 0.075 : 0.095)
+                : (fps >= 90 ? 0.11 : fps >= 50 ? 0.115 : 0.14);
+            var maxBitrate = connectionMode == ConnectionMode.Lan ? 28_000_000 : 64_000_000;
             var bitrate = pixelsPerSecond * bitsPerPixel;
-            return RoundBitrate(Math.Clamp((int)Math.Round(bitrate), 4_000_000, 64_000_000));
+            return RoundBitrate(Math.Clamp((int)Math.Round(bitrate), 3_000_000, maxBitrate));
         }
 
-        public static int RecommendedGop(int width, int height, int fps)
+        public static int RecommendedGop(
+            int width,
+            int height,
+            int fps,
+            ConnectionMode connectionMode = ConnectionMode.Usb)
         {
-            var preset = FindResolutionTuning(width, height);
+            var preset = FindResolutionTuning(width, height, connectionMode);
             if (preset is not null && fps >= 90)
             {
                 return preset.Gop120Fps;
@@ -16227,9 +16448,13 @@ internal static partial class Program
             return fps >= 50 ? tuning.Bitrate60Fps : tuning.Bitrate30Fps;
         }
 
-        private static H264ResolutionTuning? FindResolutionTuning(int width, int height)
+        private static H264ResolutionTuning? FindResolutionTuning(
+            int width,
+            int height,
+            ConnectionMode connectionMode = ConnectionMode.Usb)
         {
-            return ResolutionTunings.FirstOrDefault(tuning => tuning.Width == width && tuning.Height == height);
+            var table = connectionMode == ConnectionMode.Lan ? LanResolutionTunings : ResolutionTunings;
+            return table.FirstOrDefault(tuning => tuning.Width == width && tuning.Height == height);
         }
 
         private static int LowLatencyBufferSize(int bitrate)
@@ -16308,6 +16533,7 @@ internal static partial class Program
         bool MicrophoneEnabled,
         bool SpeakerEnabled,
         bool CameraEnabled,
+        bool CameraStartEnabled,
         int CameraWidth,
         int CameraHeight,
         int CameraFps,
@@ -16372,6 +16598,7 @@ internal static partial class Program
             var microphoneEnabled = true;
             var speakerEnabled = true;
             var cameraEnabled = true;
+            var cameraStartEnabled = false;
             var audioBackend = AudioBackendKind.LegacySharedMemory;
             string? audioOutputLoopbackEndpointId = null;
             string? audioMicrophoneRenderEndpointId = null;
@@ -16402,6 +16629,16 @@ internal static partial class Program
                 else if (arg.Equals("--disable-camera", StringComparison.OrdinalIgnoreCase))
                 {
                     cameraEnabled = false;
+                    cameraStartEnabled = false;
+                }
+                else if (arg.Equals("--camera-start-enabled", StringComparison.OrdinalIgnoreCase)
+                    || arg.Equals("--enable-camera", StringComparison.OrdinalIgnoreCase))
+                {
+                    cameraStartEnabled = true;
+                }
+                else if (arg.Equals("--camera-start-disabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    cameraStartEnabled = false;
                 }
             }
 
@@ -16654,12 +16891,12 @@ internal static partial class Program
 
             if (autoVideoBitrate)
             {
-                videoBitrate = RecommendedBitrate(videoWidth, videoHeight, videoFps);
+                videoBitrate = RecommendedBitrate(videoWidth, videoHeight, videoFps, connectionMode);
             }
 
             if (autoVideoGop)
             {
-                videoGop = H264EncoderTuning.RecommendedGop(videoWidth, videoHeight, videoFps);
+                videoGop = H264EncoderTuning.RecommendedGop(videoWidth, videoHeight, videoFps, connectionMode);
             }
 
             if (IsIddVideoSource(videoSource))
@@ -16716,6 +16953,7 @@ internal static partial class Program
                 microphoneEnabled,
                 speakerEnabled,
                 cameraEnabled,
+                cameraStartEnabled,
                 cameraWidth,
                 cameraHeight,
                 cameraFps,
@@ -16818,9 +17056,9 @@ internal static partial class Program
             };
         }
 
-        private static int RecommendedBitrate(int width, int height, int refreshRate)
+        private static int RecommendedBitrate(int width, int height, int refreshRate, ConnectionMode connectionMode = ConnectionMode.Usb)
         {
-            return H264EncoderTuning.RecommendedBitrateForMode(width, height, refreshRate);
+            return H264EncoderTuning.RecommendedBitrateForMode(width, height, refreshRate, connectionMode);
         }
 
         private static VideoSourceKind ParseVideoSource(string value)
@@ -16905,11 +17143,13 @@ internal static partial class Program
         private readonly object _lock = new();
         private readonly HostOptions _baseOptions;
         private VideoMode _current;
+        private int _ceilingFps;
 
         public VideoModeState(HostOptions options)
         {
             _baseOptions = options;
             _current = VideoMode.FromOptions(options);
+            _ceilingFps = Math.Max(1, _current.Fps);
         }
 
         public VideoMode Current
@@ -16923,14 +17163,35 @@ internal static partial class Program
             }
         }
 
+        public int CeilingFps
+        {
+            get
+            {
+                lock (_lock)
+                {
+                    return _ceilingFps;
+                }
+            }
+        }
+
         public VideoMode Set(int width, int height, int fps)
+        {
+            return SetInternal(width, height, fps, updateCeiling: true);
+        }
+
+        public VideoMode SetAdaptiveFps(int width, int height, int fps)
+        {
+            return SetInternal(width, height, fps, updateCeiling: false);
+        }
+
+        private VideoMode SetInternal(int width, int height, int fps, bool updateCeiling)
         {
             var normalizedFps = fps > 0 ? fps : Current.Fps;
             var bitrate = _baseOptions.AutoVideoBitrate
-                ? RecommendedBitrate(width, height, normalizedFps)
+                ? RecommendedBitrate(width, height, normalizedFps, _baseOptions.ConnectionMode)
                 : _baseOptions.VideoBitrate;
             var gop = _baseOptions.AutoVideoGop
-                ? H264EncoderTuning.RecommendedGop(width, height, normalizedFps)
+                ? H264EncoderTuning.RecommendedGop(width, height, normalizedFps, _baseOptions.ConnectionMode)
                 : _baseOptions.VideoGop;
             var next = new VideoMode(
                 width,
@@ -16940,11 +17201,24 @@ internal static partial class Program
                 gop,
                 ResolutionPresetNameFor(width, height));
 
+            int ceilingFps;
+            VideoMode applied;
             lock (_lock)
             {
                 _current = next;
-                return _current;
+                if (updateCeiling)
+                {
+                    _ceilingFps = Math.Max(1, normalizedFps);
+                }
+
+                ceilingFps = _ceilingFps;
+                applied = _current;
             }
+
+            Log(
+                "VIDEO MODE",
+                $"width={applied.Width} height={applied.Height} fps={applied.Fps} ceilingFps={ceilingFps} preset={applied.ResolutionPreset} bitrate={applied.Bitrate}");
+            return applied;
         }
 
         public HostOptions CreateOptionsSnapshot()
@@ -16966,9 +17240,9 @@ internal static partial class Program
             };
         }
 
-        private static int RecommendedBitrate(int width, int height, int refreshRate)
+        private static int RecommendedBitrate(int width, int height, int refreshRate, ConnectionMode connectionMode = ConnectionMode.Usb)
         {
-            return H264EncoderTuning.RecommendedBitrateForMode(width, height, refreshRate);
+            return H264EncoderTuning.RecommendedBitrateForMode(width, height, refreshRate, connectionMode);
         }
     }
 

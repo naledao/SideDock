@@ -806,9 +806,34 @@ internal static partial class Program
 
     private sealed record LanPairingFile(int Version, IReadOnlyList<LanPairedDevice> Devices);
 
+    private static readonly string[] VirtualAdapterKeywords =
+    [
+        "tun",
+        "tap",
+        "mihomo",
+        "clash",
+        "sing-box",
+        "wintun",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "docker",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "zerotier",
+        "tailscale",
+        "wireguard",
+        "radmin",
+        "hamachi",
+        "npcap",
+        "bluetooth",
+        "loopback"
+    ];
+
     private static IReadOnlyList<IPAddress> GetLanAddresses()
     {
-        var addresses = new List<IPAddress>();
+        var ranked = new List<(IPAddress Address, int Priority, bool IsVirtual)>();
         try
         {
             foreach (var networkInterface in NetworkInterface.GetAllNetworkInterfaces())
@@ -819,14 +844,32 @@ internal static partial class Program
                     continue;
                 }
 
-                foreach (var unicast in networkInterface.GetIPProperties().UnicastAddresses)
+                var ipProps = networkInterface.GetIPProperties();
+                var hasIpv4Gateway = ipProps.GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily == AddressFamily.InterNetwork
+                    && !IPAddress.Any.Equals(g.Address));
+                var adapterText = $"{networkInterface.Name} {networkInterface.Description}";
+                var isVirtualAdapter = IsVirtualAdapterName(adapterText);
+
+                foreach (var unicast in ipProps.UnicastAddresses)
                 {
-                    if (unicast.Address.AddressFamily == AddressFamily.InterNetwork
-                        && !IPAddress.IsLoopback(unicast.Address)
-                        && !unicast.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                    var address = unicast.Address;
+                    if (address.AddressFamily != AddressFamily.InterNetwork
+                        || IPAddress.IsLoopback(address)
+                        || IsLinkLocalIpv4(address)
+                        || IsBenchmarkOrProxyTunIpv4(address))
                     {
-                        addresses.Add(unicast.Address);
+                        continue;
                     }
+
+                    var isCgnat = IsCgnatIpv4(address);
+                    var isVirtual = isVirtualAdapter || isCgnat;
+                    var priority = ComputeLanAddressPriority(
+                        networkInterface.NetworkInterfaceType,
+                        hasIpv4Gateway,
+                        isVirtual,
+                        address);
+                    ranked.Add((address, priority, isVirtual));
                 }
             }
         }
@@ -835,6 +878,89 @@ internal static partial class Program
             Log("LAN", $"address enumeration failed error={ex.Message}");
         }
 
-        return addresses.Distinct().ToArray();
+        var physicalOnly = ranked.Where(item => !item.IsVirtual).ToList();
+        var selected = physicalOnly.Count > 0 ? physicalOnly : ranked;
+        return selected
+            .OrderByDescending(item => item.Priority)
+            .Select(item => item.Address)
+            .Distinct()
+            .ToArray();
+    }
+
+    private static bool IsVirtualAdapterName(string value)
+    {
+        foreach (var keyword in VirtualAdapterKeywords)
+        {
+            if (value.Contains(keyword, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsLinkLocalIpv4(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 169 && bytes[1] == 254;
+    }
+
+    private static bool IsBenchmarkOrProxyTunIpv4(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 198 && (bytes[1] & 0xFE) == 18;
+    }
+
+    private static bool IsCgnatIpv4(IPAddress address)
+    {
+        var bytes = address.GetAddressBytes();
+        return bytes.Length == 4 && bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127;
+    }
+
+    private static int ComputeLanAddressPriority(
+        NetworkInterfaceType interfaceType,
+        bool hasIpv4Gateway,
+        bool isVirtual,
+        IPAddress address)
+    {
+        var score = 0;
+        if (!isVirtual)
+        {
+            score += 100;
+        }
+
+        if (hasIpv4Gateway)
+        {
+            score += 50;
+        }
+
+        if (interfaceType == NetworkInterfaceType.Ethernet)
+        {
+            score += 25;
+        }
+        else if (interfaceType == NetworkInterfaceType.Wireless80211)
+        {
+            score += 20;
+        }
+
+        var bytes = address.GetAddressBytes();
+        if (bytes.Length == 4)
+        {
+            if (bytes[0] == 192 && bytes[1] == 168)
+            {
+                score += 15;
+            }
+            else if (bytes[0] == 10)
+            {
+                score += 12;
+            }
+            else if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31)
+            {
+                score += 8;
+            }
+        }
+
+        return score;
     }
 }

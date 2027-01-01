@@ -34,6 +34,7 @@ public final class VideoClient {
         void onVideoLog(String message);
         void onVideoStats(VideoStats stats);
         void onVideoError(String code, String message);
+        void onKeyFrameRequested(String reason);
     }
 
     public static final class VideoStats {
@@ -159,6 +160,7 @@ public final class VideoClient {
     private static final int FRAME_KIND_KEEPALIVE = 3;
     private static final long FRAME_STATS_INTERVAL_MS = 500L;
     private static final int DECODE_QUEUE_CAPACITY = 12;
+    private static final long DRAIN_WAIT_STEP_US = 2000L;
 
     private final ConnectionProfile connectionProfile;
     private final Listener listener;
@@ -221,6 +223,8 @@ public final class VideoClient {
     private double p99QueueToRenderMs;
     private long localPipelineLatencyMs;
     private double lastEncodeMs;
+    private int inFlightFrames;
+    private int consecutiveSkippedRenders;
     private volatile long serverTimeOffsetMs;
     private volatile long latencyErrorBoundMs = Long.MAX_VALUE;
 
@@ -266,12 +270,16 @@ public final class VideoClient {
     }
 
     public boolean isRunningFor(Surface nextSurface, int nextPort, int nextWidth, int nextHeight, int nextFps) {
-        return running
-            && surface == nextSurface
-            && port == nextPort
-            && width == nextWidth
-            && height == nextHeight
-            && fps == Math.max(1, nextFps);
+        synchronized (lifecycleLock) {
+            return running
+                && executor != null
+                && !executor.isShutdown()
+                && surface == nextSurface
+                && port == nextPort
+                && width == nextWidth
+                && height == nextHeight
+                && fps == Math.max(1, nextFps);
+        }
     }
 
     public void setServerTimeOffsetMs(long offsetMs, long errorBoundMs) {
@@ -338,6 +346,8 @@ public final class VideoClient {
         p99QueueToRenderMs = 0.0;
         localPipelineLatencyMs = 0L;
         lastEncodeMs = 0.0;
+        inFlightFrames = 0;
+        consecutiveSkippedRenders = 0;
     }
 
     private boolean isCurrentGeneration(long runGeneration) {
@@ -354,38 +364,49 @@ public final class VideoClient {
 
     private void connectLoop(long runGeneration) {
         boolean firstAttempt = true;
-        while (running && isCurrentGeneration(runGeneration) && surface != null && surface.isValid()) {
-            emitState(firstAttempt ? "CONNECTING" : "RECONNECTING");
-            firstAttempt = false;
-            Socket attemptSocket = null;
+        try {
+            while (running && isCurrentGeneration(runGeneration) && surface != null && surface.isValid()) {
+                emitState(firstAttempt ? "CONNECTING" : "RECONNECTING");
+                firstAttempt = false;
+                Socket attemptSocket = null;
 
-            try {
-                attemptSocket = SocketTransport.connectData(connectionProfile, port, "video");
-                openDecodeRead(attemptSocket, runGeneration);
-            } catch (Exception ex) {
-                if (running && !isSupersededGeneration(runGeneration)) {
-                    decodeErrors += 1;
-                    String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
-                    String code = isDecoderUnsupported(ex) ? ERROR_DECODER_UNSUPPORTED : ERROR_VIDEO_FAILED;
-                    Log.e(TAG, "video failed", ex);
-                    emitError(code, message);
-                    emitLog("Video channel disconnected: " + message);
+                try {
+                    attemptSocket = SocketTransport.connectData(connectionProfile, port, "video");
+                    openDecodeRead(attemptSocket, runGeneration);
+                } catch (Exception ex) {
+                    if (running && !isSupersededGeneration(runGeneration)) {
+                        decodeErrors += 1;
+                        String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                        String code = isDecoderUnsupported(ex) ? ERROR_DECODER_UNSUPPORTED : ERROR_VIDEO_FAILED;
+                        Log.e(TAG, "video failed", ex);
+                        emitError(code, message);
+                        emitLog("Video channel disconnected: " + message);
+                    }
+                } finally {
+                    closeSocket(attemptSocket);
+                    if (!isSupersededGeneration(runGeneration)) {
+                        emitStats();
+                    }
                 }
-            } finally {
-                closeSocket(attemptSocket);
-                if (!isSupersededGeneration(runGeneration)) {
-                    emitStats();
+
+                if (running && isCurrentGeneration(runGeneration) && surface != null && surface.isValid()) {
+                    reconnects += 1;
+                    sleepQuietly(Math.min(1000L * reconnects, 5000L));
                 }
             }
-
-            if (running && isCurrentGeneration(runGeneration) && surface != null && surface.isValid()) {
-                reconnects += 1;
-                sleepQuietly(Math.min(1000L * reconnects, 5000L));
+        } finally {
+            boolean exitedUnexpectedly = false;
+            synchronized (lifecycleLock) {
+                if (generation == runGeneration) {
+                    exitedUnexpectedly = running;
+                    running = false;
+                }
             }
-        }
-
-        if (isCurrentGeneration(runGeneration)) {
-            emitState("STOPPED");
+            Log.i(TAG, "connectLoop exited unexpected=" + exitedUnexpectedly
+                + " surfaceValid=" + (surface != null && surface.isValid()));
+            if (isCurrentGeneration(runGeneration)) {
+                emitState("STOPPED");
+            }
         }
     }
 
@@ -443,19 +464,35 @@ public final class VideoClient {
         long submittedPackets = 0L;
         long lastDecodeSeq = -1L;
         boolean waitingForKeyFrame = false;
+        long lastKeyFrameRequestAtMs = 0L;
         boolean decodeDisabled = false;
         boolean forceSoftwareDecoder = false;
         String decoderName = "";
 
         try {
+            inFlightFrames = 0;
+            consecutiveSkippedRenders = 0;
             while (running) {
+                if (codec != null && inFlightFrames > 0 && decodeQueue.isEmpty() && !decodeQueue.isClosed()) {
+                    long maxDrainWaitMs = Math.min(12L, Math.max(4L, (1000L / Math.max(1, fps)) - 4L));
+                    long deadlineNanos = System.nanoTime() + maxDrainWaitMs * 1_000_000L;
+                    while (running && inFlightFrames > 0 && decodeQueue.isEmpty() && !decodeQueue.isClosed()) {
+                        long remainingUs = (deadlineNanos - System.nanoTime()) / 1000L;
+                        if (remainingUs <= 0L) {
+                            break;
+                        }
+                        long stepUs = Math.min(DRAIN_WAIT_STEP_US, remainingUs);
+                        drainOutput(codec, bufferInfo, stepUs, decodeQueue);
+                    }
+                }
+
                 VideoPacket packet = decodeQueue.take(250L);
                 if (packet == null) {
                     if (decodeQueue.isClosed()) {
                         break;
                     }
                     if (codec != null) {
-                        drainOutput(codec, bufferInfo, 0L);
+                        drainOutput(codec, bufferInfo, 0L, decodeQueue);
                     }
                     continue;
                 }
@@ -468,14 +505,25 @@ public final class VideoClient {
                 lastDecodeSeq = packet.seq;
                 if (sequenceGap) {
                     pendingPackets.clear();
-                    if (!waitingForKeyFrame) {
+                    boolean newlyWaiting = !waitingForKeyFrame;
+                    if (newlyWaiting) {
                         emitLog("Video packet gap detected; waiting for key frame");
                     }
                     waitingForKeyFrame = true;
+                    long nowMs = System.currentTimeMillis();
+                    if (newlyWaiting && nowMs - lastKeyFrameRequestAtMs >= 600L) {
+                        lastKeyFrameRequestAtMs = nowMs;
+                        emitKeyFrameRequest("packet_gap");
+                    }
                 }
 
                 if (waitingForKeyFrame && !packet.isKeyFrame) {
                     droppedFrames += 1;
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastKeyFrameRequestAtMs >= 700L) {
+                        lastKeyFrameRequestAtMs = nowMs;
+                        emitKeyFrameRequest("awaiting_keyframe");
+                    }
                     continue;
                 }
 
@@ -491,20 +539,37 @@ public final class VideoClient {
                     if (codec == null && (codecConfig.isReady() || pendingPackets.size() >= 30)) {
                         codec = createDecoder(codecConfig, forceSoftwareDecoder);
                         decoderName = codec.getName();
-                        emitLog("MediaCodec started, csd=" + codecConfig.isReady());
-                        Log.i(TAG, "MediaCodec started csd=" + codecConfig.isReady());
+                        inFlightFrames = 0;
+                        consecutiveSkippedRenders = 0;
+                        emitLog("MediaCodec started (" + decoderName + "), csd=" + codecConfig.isReady());
+                        Log.i(TAG, "MediaCodec started name=" + decoderName + " csd=" + codecConfig.isReady());
+                        int skippedQueued = decodeQueue.dropBeforeLatestKeyFrame();
+                        if (skippedQueued >= 0) {
+                            int skippedTotal = pendingPackets.size() + skippedQueued;
+                            pendingPackets.clear();
+                            droppedFrames += skippedTotal;
+                            lastDecodeSeq = -1L;
+                            waitingForKeyFrame = false;
+                            Log.i(TAG, "startup fast-forwarded to latest keyframe skipped=" + skippedTotal);
+                        }
                     }
 
                     while (codec != null && !pendingPackets.isEmpty()) {
                         long nextSubmittedPacket = submittedPackets + 1L;
-                        if (queuePacket(codec, bufferInfo, pendingPackets.removeFirst(), nextSubmittedPacket)) {
+                        if (queuePacket(codec, bufferInfo, pendingPackets.removeFirst(), nextSubmittedPacket, decodeQueue)) {
                             submittedPackets = nextSubmittedPacket;
                         } else {
                             pendingPackets.clear();
-                            if (!waitingForKeyFrame) {
+                            boolean newlyWaiting = !waitingForKeyFrame;
+                            if (newlyWaiting) {
                                 emitLog("MediaCodec input queue dropped a packet; waiting for key frame");
                             }
                             waitingForKeyFrame = true;
+                            long nowMs = System.currentTimeMillis();
+                            if (newlyWaiting && nowMs - lastKeyFrameRequestAtMs >= 600L) {
+                                lastKeyFrameRequestAtMs = nowMs;
+                                emitKeyFrameRequest("decoder_input_drop");
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -512,6 +577,8 @@ public final class VideoClient {
                     pendingPackets.clear();
                     releaseCodecQuietly(codec);
                     codec = null;
+                    inFlightFrames = 0;
+                    consecutiveSkippedRenders = 0;
                     String message = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
                     if (!forceSoftwareDecoder && shouldRetryWithSoftwareDecoder(decoderName, ex)) {
                         forceSoftwareDecoder = true;
@@ -548,46 +615,125 @@ public final class VideoClient {
     }
 
     private MediaCodec createDecoder(CodecConfig codecConfig, boolean forceSoftwareDecoder) throws Exception {
-        MediaFormat format = createDecoderFormat(codecConfig, true);
-        MediaCodec codec = createDecoderInstance(forceSoftwareDecoder);
-        String decoderName = codec.getName();
-        try {
-            Log.i(TAG, "configuring decoder name=" + decoderName + " format=" + format);
-            codec.configure(format, surface, null, 0);
-        } catch (Exception ex) {
-            Log.w(TAG, "decoder configure with low-latency failed name=" + decoderName, ex);
-            codec.release();
-            MediaFormat fallbackFormat = createDecoderFormat(codecConfig, false);
-            codec = createDecoderInstance(forceSoftwareDecoder);
-            decoderName = codec.getName();
-            Log.i(TAG, "configuring decoder fallback name=" + decoderName + " format=" + fallbackFormat);
-            codec.configure(fallbackFormat, surface, null, 0);
-            emitLog("MediaCodec low-latency keys ignored: " + ex.getClass().getSimpleName());
-        }
-
-        codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
-            @Override
-            public void onFrameRendered(MediaCodec codec, long presentationTimeUs, long nanoTime) {
-                recordFrameRendered(presentationTimeUs, nanoTime);
-            }
-        }, mainHandler);
-        codec.start();
-        Log.i(TAG, "MediaCodec started name=" + decoderName + " csd=" + codecConfig.isReady());
-        return codec;
-    }
-
-    private MediaCodec createDecoderInstance(boolean forceSoftwareDecoder) throws Exception {
         if (forceSoftwareDecoder) {
             String softwareDecoder = findSoftwareAvcDecoder();
             if (softwareDecoder != null) {
                 Log.i(TAG, "selected software decoder name=" + softwareDecoder);
-                return MediaCodec.createByCodecName(softwareDecoder);
+            } else {
+                Log.w(TAG, "software AVC decoder not found; falling back to decoder by type");
             }
-
-            Log.w(TAG, "software AVC decoder not found; falling back to decoder by type");
+            return configureAndStartDecoder(softwareDecoder, codecConfig);
         }
 
-        return MediaCodec.createDecoderByType("video/avc");
+        String preferredHardwareDecoder = findPreferredHardwareAvcDecoder();
+        if (preferredHardwareDecoder != null) {
+            try {
+                Log.i(TAG, "selected preferred hardware decoder name=" + preferredHardwareDecoder);
+                return configureAndStartDecoder(preferredHardwareDecoder, codecConfig);
+            } catch (Exception ex) {
+                Log.w(TAG, "preferred hardware decoder failed name=" + preferredHardwareDecoder + "; falling back to default", ex);
+                emitLog("Preferred decoder " + preferredHardwareDecoder + " failed; falling back to default");
+            }
+        }
+
+        return configureAndStartDecoder(null, codecConfig);
+    }
+
+    private MediaCodec configureAndStartDecoder(String codecName, CodecConfig codecConfig) throws Exception {
+        Exception lastFailure = null;
+        for (int lowLatencyLevel = 2; lowLatencyLevel >= 0; lowLatencyLevel -= 1) {
+            MediaCodec codec = null;
+            try {
+                codec = codecName != null
+                    ? MediaCodec.createByCodecName(codecName)
+                    : MediaCodec.createDecoderByType("video/avc");
+                String decoderName = codec.getName();
+                MediaFormat format = createDecoderFormat(codecConfig, lowLatencyLevel, decoderName);
+                Log.i(TAG, "configuring decoder name=" + decoderName + " ll=" + lowLatencyLevel + " format=" + format);
+                codec.configure(format, surface, null, 0);
+                codec.setOnFrameRenderedListener(new MediaCodec.OnFrameRenderedListener() {
+                    @Override
+                    public void onFrameRendered(MediaCodec activeCodec, long presentationTimeUs, long nanoTime) {
+                        recordFrameRendered(presentationTimeUs, nanoTime);
+                    }
+                }, mainHandler);
+                codec.start();
+                Log.i(TAG, "MediaCodec started name=" + decoderName + " ll=" + lowLatencyLevel + " csd=" + codecConfig.isReady());
+                return codec;
+            } catch (Exception ex) {
+                lastFailure = ex;
+                Log.w(TAG, "decoder configure/start failed name=" + codecName + " ll=" + lowLatencyLevel, ex);
+                releaseCodecQuietly(codec);
+                if (lowLatencyLevel == 0) {
+                    throw ex;
+                }
+                if (lowLatencyLevel == 1) {
+                    emitLog("MediaCodec low-latency keys ignored: " + ex.getClass().getSimpleName());
+                }
+            }
+        }
+
+        throw lastFailure != null ? lastFailure : new IllegalStateException("Unable to configure MediaCodec");
+    }
+
+    private String findPreferredHardwareAvcDecoder() {
+        if (Build.VERSION.SDK_INT < 30) {
+            return null;
+        }
+
+        try {
+            MediaCodecList codecList = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            MediaCodecInfo[] codecInfos = codecList.getCodecInfos();
+            String bestName = null;
+            int bestScore = -1;
+            for (MediaCodecInfo codecInfo : codecInfos) {
+                if (codecInfo.isEncoder() || isSoftwareDecoder(codecInfo)) {
+                    continue;
+                }
+
+                String name = codecInfo.getName();
+                if (name == null) {
+                    continue;
+                }
+                String normalized = name.toLowerCase();
+                if (normalized.contains("secure") || !normalized.startsWith("c2.")) {
+                    continue;
+                }
+
+                MediaCodecInfo.CodecCapabilities capabilities = null;
+                for (String type : codecInfo.getSupportedTypes()) {
+                    if ("video/avc".equalsIgnoreCase(type)) {
+                        try {
+                            capabilities = codecInfo.getCapabilitiesForType(type);
+                        } catch (Exception ignored) {
+                        }
+                        break;
+                    }
+                }
+                if (capabilities == null
+                    || !capabilities.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                    continue;
+                }
+
+                MediaCodecInfo.VideoCapabilities videoCaps = capabilities.getVideoCapabilities();
+                if (videoCaps != null && !videoCaps.isSizeSupported(width, height)) {
+                    continue;
+                }
+
+                int score = 100;
+                if (normalized.contains("qti") || normalized.contains("qcom")) {
+                    score += 20;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestName = name;
+                }
+            }
+            return bestName;
+        } catch (Exception ex) {
+            Log.w(TAG, "unable to enumerate hardware AVC decoders", ex);
+            return null;
+        }
     }
 
     private String findSoftwareAvcDecoder() {
@@ -637,15 +783,29 @@ public final class VideoClient {
             || normalized.startsWith("c2.android");
     }
 
-    private MediaFormat createDecoderFormat(CodecConfig codecConfig, boolean lowLatency) {
+    private MediaFormat createDecoderFormat(CodecConfig codecConfig, int lowLatencyLevel, String decoderName) {
         MediaFormat format = MediaFormat.createVideoFormat("video/avc", width, height);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_PAYLOAD_LENGTH);
-        if (lowLatency) {
+        if (lowLatencyLevel >= 1) {
             format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            format.setFloat(MediaFormat.KEY_OPERATING_RATE, (float) Math.max(1, fps));
+            format.setFloat(MediaFormat.KEY_OPERATING_RATE, (float) Math.max(60, fps));
             if (Build.VERSION.SDK_INT >= 30) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            }
+        }
+        if (lowLatencyLevel >= 2 && decoderName != null) {
+            String normalized = decoderName.toLowerCase();
+            if (normalized.contains("qcom") || normalized.contains("qti")) {
+                format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1);
+                format.setInteger("vendor.qti-ext-dec-picture-order.enable", 1);
+                format.setInteger("vendor.low-latency.enable", 1);
+            } else if (normalized.contains("mtk")) {
+                format.setInteger("vdec-lowlatency", 1);
+            } else if (normalized.contains("exynos")) {
+                format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1);
+            } else if (normalized.contains("hisi") || normalized.contains("kirin")) {
+                format.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1);
             }
         }
         if (codecConfig.sps != null) {
@@ -661,14 +821,15 @@ public final class VideoClient {
         MediaCodec codec,
         MediaCodec.BufferInfo bufferInfo,
         VideoPacket packet,
-        long submittedPackets
+        long submittedPackets,
+        LatestVideoPacketQueue decodeQueue
     ) throws Exception {
-        drainOutput(codec, bufferInfo, 0L);
+        drainOutput(codec, bufferInfo, 0L, decodeQueue);
 
         int inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US);
         int attempts = 0;
-        while (inputIndex < 0 && attempts < 5) {
-            drainOutput(codec, bufferInfo, INPUT_TIMEOUT_US);
+        while (inputIndex < 0 && attempts < 8) {
+            drainOutput(codec, bufferInfo, INPUT_TIMEOUT_US, decodeQueue);
             inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US);
             attempts += 1;
         }
@@ -692,40 +853,96 @@ public final class VideoClient {
         long queueInputAtNanos = System.nanoTime();
         lastReceiveToQueueMs = nanosToMs(queueInputAtNanos - packet.receiveElapsedRealtimeNanos);
         codec.queueInputBuffer(inputIndex, 0, packet.payload.length, presentationTimeUs, 0);
+        inFlightFrames += 1;
         synchronized (timingLock) {
             packetTimings.put(presentationTimeUs, new PacketTiming(packet, queueInputAtNanos));
             trimPacketTimingsLocked();
         }
-        drainOutput(codec, bufferInfo, 0L);
+        drainOutput(codec, bufferInfo, 0L, decodeQueue);
         return true;
     }
 
-    private void drainOutput(MediaCodec codec, MediaCodec.BufferInfo bufferInfo, long timeoutUs) {
-        while (running) {
-            int outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs);
-            if (outputIndex >= 0) {
-                boolean render = bufferInfo.size > 0;
-                if (render) {
-                    recordFrameOutput(bufferInfo.presentationTimeUs);
-                }
-                codec.releaseOutputBuffer(outputIndex, render);
-                if (render) {
-                    framesDecoded += 1;
-                    long now = System.currentTimeMillis();
-                    if (framesDecoded == 1L || now - lastFrameStatsEmitAtMs >= FRAME_STATS_INTERVAL_MS) {
-                        lastFrameStatsEmitAtMs = now;
-                        emitStats();
+    private int drainOutput(
+        MediaCodec codec,
+        MediaCodec.BufferInfo bufferInfo,
+        long timeoutUs,
+        LatestVideoPacketQueue decodeQueue
+    ) {
+        int drainedCount = 0;
+        int pendingRenderIndex = -1;
+        long pendingRenderPts = 0L;
+        long currentTimeoutUs = timeoutUs;
+
+        try {
+            while (running) {
+                int outputIndex = codec.dequeueOutputBuffer(bufferInfo, currentTimeoutUs);
+                if (outputIndex >= 0) {
+                    boolean hasFrame = bufferInfo.size > 0;
+                    if (!hasFrame) {
+                        codec.releaseOutputBuffer(outputIndex, false);
+                    } else {
+                        drainedCount += 1;
+                        inFlightFrames = Math.max(0, inFlightFrames - 1);
+                        if (pendingRenderIndex >= 0) {
+                            releaseSkippedOutputFrame(codec, pendingRenderIndex, pendingRenderPts);
+                        }
+                        pendingRenderIndex = outputIndex;
+                        pendingRenderPts = bufferInfo.presentationTimeUs;
                     }
+                    currentTimeoutUs = 0L;
+                    continue;
                 }
-                timeoutUs = 0L;
-                continue;
+                if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    emitLog("Output format: " + codec.getOutputFormat());
+                    currentTimeoutUs = 0L;
+                    continue;
+                }
+                break;
             }
-            if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                emitLog("Output format: " + codec.getOutputFormat());
-                timeoutUs = 0L;
-                continue;
+        } catch (RuntimeException ex) {
+            if (pendingRenderIndex >= 0) {
+                try {
+                    codec.releaseOutputBuffer(pendingRenderIndex, false);
+                } catch (Exception ignored) {
+                }
             }
-            break;
+            throw ex;
+        }
+
+        if (pendingRenderIndex >= 0) {
+            boolean skipForBacklog = framesRendered > 0L
+                && decodeQueue != null
+                && decodeQueue.size() >= 2
+                && consecutiveSkippedRenders < 3;
+            if (skipForBacklog) {
+                consecutiveSkippedRenders += 1;
+                releaseSkippedOutputFrame(codec, pendingRenderIndex, pendingRenderPts);
+            } else {
+                consecutiveSkippedRenders = 0;
+                recordFrameOutput(pendingRenderPts);
+                codec.releaseOutputBuffer(pendingRenderIndex, true);
+                framesDecoded += 1;
+                maybeEmitFrameStats();
+            }
+        }
+
+        return drainedCount;
+    }
+
+    private void releaseSkippedOutputFrame(MediaCodec codec, int outputIndex, long presentationTimeUs) {
+        synchronized (timingLock) {
+            packetTimings.remove(presentationTimeUs);
+        }
+        codec.releaseOutputBuffer(outputIndex, false);
+        framesDecoded += 1;
+        maybeEmitFrameStats();
+    }
+
+    private void maybeEmitFrameStats() {
+        long now = System.currentTimeMillis();
+        if (framesDecoded == 1L || now - lastFrameStatsEmitAtMs >= FRAME_STATS_INTERVAL_MS) {
+            lastFrameStatsEmitAtMs = now;
+            emitStats();
         }
     }
 
@@ -743,11 +960,15 @@ public final class VideoClient {
 
     private void recordFrameRendered(long presentationTimeUs, long renderedFrameNanos) {
         long callbackAtNanos = System.nanoTime();
-        long renderAtNanos = renderedFrameNanos > 0L ? renderedFrameNanos : callbackAtNanos;
         synchronized (timingLock) {
             framesRendered += 1;
             PacketTiming timing = packetTimings.remove(presentationTimeUs);
+            long renderAtNanos = callbackAtNanos;
             if (timing != null) {
+                if (renderedFrameNanos >= timing.receiveElapsedRealtimeNanos
+                    && renderedFrameNanos <= callbackAtNanos + 50_000_000L) {
+                    renderAtNanos = renderedFrameNanos;
+                }
                 if (timing.outputElapsedRealtimeNanos > 0L) {
                     lastOutputToRenderMs = nanosToMs(renderAtNanos - timing.outputElapsedRealtimeNanos);
                     addSample(outputToRenderSamples, lastOutputToRenderMs);
@@ -756,6 +977,8 @@ public final class VideoClient {
                 addSample(queueToRenderSamples, lastQueueToRenderMs);
                 localPipelineLatencyMs = Math.round(nanosToMs(renderAtNanos - timing.receiveElapsedRealtimeNanos));
                 roughLatencyMs = renderedLatencySinceHostTimestampMs(timing, renderAtNanos);
+            } else if (renderedFrameNanos > 0L && renderedFrameNanos <= callbackAtNanos + 50_000_000L) {
+                renderAtNanos = renderedFrameNanos;
             }
             updateInstantRenderFpsLocked(renderAtNanos);
         }
@@ -983,6 +1206,15 @@ public final class VideoClient {
             @Override
             public void run() {
                 listener.onVideoError(code, message);
+            }
+        });
+    }
+
+    private void emitKeyFrameRequest(String reason) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onKeyFrameRequested(reason);
             }
         });
     }
@@ -1359,6 +1591,43 @@ public final class VideoClient {
                     wait(timeoutMs);
                 }
                 return packets.isEmpty() ? null : packets.removeFirst();
+            }
+        }
+
+        private int size() {
+            synchronized (this) {
+                return packets.size();
+            }
+        }
+
+        private boolean isEmpty() {
+            synchronized (this) {
+                return packets.isEmpty();
+            }
+        }
+
+        private int dropBeforeLatestKeyFrame() {
+            synchronized (this) {
+                if (packets.isEmpty()) {
+                    return -1;
+                }
+                int latestKeyIndex = -1;
+                int index = 0;
+                for (VideoPacket packet : packets) {
+                    if (packet.isKeyFrame) {
+                        latestKeyIndex = index;
+                    }
+                    index += 1;
+                }
+                if (latestKeyIndex < 0) {
+                    return -1;
+                }
+                int dropped = 0;
+                while (dropped < latestKeyIndex) {
+                    packets.removeFirst();
+                    dropped += 1;
+                }
+                return dropped;
             }
         }
 

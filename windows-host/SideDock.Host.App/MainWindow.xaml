@@ -1345,7 +1345,7 @@
                                             Width="54"
                                             MinWidth="54"
                                             HorizontalAlignment="Right"
-                                            IsOn="True"
+                                            IsOn="False"
                                             Toggled="OverviewCameraSwitch_Toggled"
                                             OnContent=""
                                             OffContent="" />

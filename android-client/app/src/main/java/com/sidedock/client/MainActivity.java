@@ -180,6 +180,8 @@ public final class MainActivity extends Activity implements ControlClient.Listen
     private String lastVideoError = "";
     private long controlSent;
     private long controlReceived;
+    private static final int CLOCK_SYNC_WINDOW_SIZE = 12;
+    private final ArrayDeque<ControlClient.ClockSync> clockSyncWindow = new ArrayDeque<>();
     private long serverTimeOffsetMs;
     private boolean serverTimeOffsetInitialized;
     private long clockSyncRttMs = Long.MAX_VALUE;
@@ -236,7 +238,7 @@ public final class MainActivity extends Activity implements ControlClient.Listen
     private boolean hostAudioEnabled = true;
     private boolean hostMicrophoneEnabled = true;
     private boolean hostSpeakerEnabled;
-    private boolean hostCameraEnabled = true;
+    private boolean hostCameraEnabled = false;
     private boolean micPermissionRequestedInSession;
     private boolean cameraPermissionRequestedInSession;
     private int audioPort = DEFAULT_AUDIO_PORT;
@@ -346,6 +348,7 @@ public final class MainActivity extends Activity implements ControlClient.Listen
         useNativePointerIcon(getWindow().getDecorView());
         requestNativePointerCapture();
         applyConnectionUri(getIntent() == null ? null : getIntent().getData());
+        updateDisplayRefreshHz();
         updateTransportControl();
         controlClient.start();
     }
@@ -514,6 +517,7 @@ public final class MainActivity extends Activity implements ControlClient.Listen
             applyAudioCaptureIntent("电脑音频已连接。");
             applyCameraCaptureIntent("Control channel connected.");
         } else {
+            resetClockSync();
             pendingCameraConfig = null;
             mainHandler.removeCallbacks(applyPendingCameraConfigRunnable);
             cameraCaptureClient.stop();
@@ -573,6 +577,9 @@ public final class MainActivity extends Activity implements ControlClient.Listen
             return;
         }
 
+        if (waitingForVideoFrame && !"CONNECTED".equals(videoState)) {
+            videoClient.stop();
+        }
         maybeStartVideo();
     }
 
@@ -878,25 +885,51 @@ public final class MainActivity extends Activity implements ControlClient.Listen
         });
     }
 
+    private void resetClockSync() {
+        clockSyncWindow.clear();
+        serverTimeOffsetMs = 0L;
+        serverTimeOffsetInitialized = false;
+        clockSyncRttMs = Long.MAX_VALUE;
+        clockSyncErrorBoundMs = Long.MAX_VALUE;
+        if (videoClient != null) {
+            videoClient.setServerTimeOffsetMs(0L, Long.MAX_VALUE);
+        }
+    }
+
     @Override
     public void onClockSync(ControlClient.ClockSync clockSync) {
         if (clockSync.errorBoundMs == Long.MAX_VALUE) {
             return;
         }
 
-        boolean betterSample = !serverTimeOffsetInitialized || clockSync.rttMs <= clockSyncRttMs + 2L;
-        if (betterSample) {
-            serverTimeOffsetMs = serverTimeOffsetInitialized
-                ? Math.round((serverTimeOffsetMs * 0.85) + (clockSync.offsetMs * 0.15))
-                : clockSync.offsetMs;
-            clockSyncRttMs = serverTimeOffsetInitialized
-                ? Math.min(clockSyncRttMs, clockSync.rttMs)
-                : clockSync.rttMs;
-            clockSyncErrorBoundMs = serverTimeOffsetInitialized
-                ? Math.min(clockSyncErrorBoundMs, clockSync.errorBoundMs)
-                : clockSync.errorBoundMs;
-            serverTimeOffsetInitialized = true;
+        clockSyncWindow.addLast(clockSync);
+        while (clockSyncWindow.size() > CLOCK_SYNC_WINDOW_SIZE) {
+            clockSyncWindow.removeFirst();
         }
+
+        ControlClient.ClockSync best = null;
+        for (ControlClient.ClockSync sample : clockSyncWindow) {
+            if (best == null || sample.rttMs <= best.rttMs) {
+                best = sample;
+            }
+        }
+        if (best == null) {
+            return;
+        }
+
+        long sumOffset = 0L;
+        int count = 0;
+        for (ControlClient.ClockSync sample : clockSyncWindow) {
+            if (sample.rttMs <= best.rttMs + 4L) {
+                sumOffset += sample.offsetMs;
+                count += 1;
+            }
+        }
+
+        serverTimeOffsetMs = count > 0 ? Math.round((double) sumOffset / count) : best.offsetMs;
+        clockSyncRttMs = best.rttMs;
+        clockSyncErrorBoundMs = best.errorBoundMs;
+        serverTimeOffsetInitialized = true;
         videoClient.setServerTimeOffsetMs(serverTimeOffsetMs, clockSyncErrorBoundMs);
         updateOverlay();
     }
@@ -950,6 +983,9 @@ public final class MainActivity extends Activity implements ControlClient.Listen
         addLog("Display metrics dpi=" + String.format(Locale.ROOT, "%.2f", metrics.dpiScale)
             + " display=" + metrics.displayWidth + "x" + metrics.displayHeight
             + " mode=" + metrics.fitMode);
+        if (videoStartReceived && metrics.displayWidth > 0 && metrics.displayHeight > 0) {
+            maybeStartVideo();
+        }
         updateOverlay();
     }
 
@@ -1084,6 +1120,13 @@ public final class MainActivity extends Activity implements ControlClient.Listen
         waitingForVideoFrame = true;
         controlClient.sendVideoError(code, message);
         addLog("视频错误 " + code + ": " + message);
+    }
+
+    @Override
+    public void onKeyFrameRequested(String reason) {
+        if (controlClient != null && controlConnectionState == ConnectionState.CONNECTED) {
+            controlClient.sendVideoKeyFrameRequest(reason);
+        }
     }
 
     @Override
@@ -3406,6 +3449,9 @@ public final class MainActivity extends Activity implements ControlClient.Listen
         float refreshHz = readDisplayRefreshHz();
         if (refreshHz > 0f) {
             displayRefreshHz = refreshHz;
+            if (controlClient != null) {
+                controlClient.setDisplayRefreshHz(Math.round(refreshHz));
+            }
         }
     }
 
@@ -3966,6 +4012,8 @@ public final class MainActivity extends Activity implements ControlClient.Listen
                 + " renderCallback=" + formatFpsValueDetailed(stats.renderFps)
                 + " vsyncCallback=" + formatFpsValueDetailed(currentDisplayCallbackFps())
                 + " latency=" + Math.max(0L, stats.localPipelineLatencyMs) + "ms"
+                + " e2e=" + Math.max(0L, stats.roughLatencyMs) + "ms"
+                + " rtt=" + (clockSyncRttMs == Long.MAX_VALUE ? "--" : (clockSyncRttMs + "ms"))
                 + " state=" + (stats.state == null ? "" : stats.state)
                 + " packets=" + stats.packetsReceived
                 + " decoded=" + stats.framesDecoded
